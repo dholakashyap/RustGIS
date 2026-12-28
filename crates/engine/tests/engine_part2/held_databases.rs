@@ -1116,8 +1116,9 @@ fn postgis_readback_deferred_trigger_live() {
     assert_eq!(name, "at commit");
 }
 
-/// A key that a table inheriting from the layer's holds too, once written, rolls the save back: which
-/// of the two rows is the layer's can't be said.
+/// A key that a table inheriting from the layer's holds too rolls the save back, whether the layer
+/// would show that row or not. One that gets there as the save commits is said, and a later edit of
+/// it isn't written over either row.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
@@ -1125,24 +1126,51 @@ fn postgis_readback_twice_the_key_live() {
     // (The child first, to be dropped first.)
     let Some(mut live) = ExportDb::open(&["key_child", "key_parent"]) else { return };
     let (child, table) = (format!("public.{}", live.tables[0]), format!("public.{}", live.tables[1]));
-    live.db
-        .batch_execute(&format!(
-            "CREATE TABLE {table} (id int PRIMARY KEY, name text, geom geometry(Point, 4326)); \
-             INSERT INTO {table} VALUES (1, 'seed', ST_SetSRID(ST_MakePoint(1, 1), 4326)); \
-             CREATE TABLE {child} () INHERITS ({table}); \
-             CREATE FUNCTION pg_temp.copied() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-               INSERT INTO {child} VALUES (NEW.id, 'child', NEW.geom); RETURN NULL; END $$; \
-             CREATE TRIGGER copied AFTER UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.copied();"
-        ))
-        .unwrap();
-    let mut s = live.session();
-    s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
-    s.run("edit.enable", &json!({"on": true})).unwrap();
-    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "oak"})).unwrap();
-    let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err().to_string();
-    assert!(refused.contains("more than one row has the key 1") && refused.contains("Nothing was saved"), "{refused}");
-    let rows: Vec<String> = live.db.query(format!("SELECT name FROM {table}").as_str(), &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(rows, ["seed"]);
+    // When the child's row gets there: with the layer's own, so at the same version (an empty shape,
+    // which the layer leaves out), as the row is written, or as the save commits.
+    for when_made in ["before", "written", "commit"] {
+        let at_commit = when_made == "commit";
+        let (kind, when) = if at_commit { ("CONSTRAINT", "DEFERRABLE INITIALLY DEFERRED") } else { ("", "") };
+        let word = if when_made == "before" { "never" } else { "oak" };
+        let empty = "ST_GeomFromText('POINT EMPTY', 4326)";
+        let first = if when_made == "before" { format!("INSERT INTO {child} VALUES (1, 'child', {empty});") } else { String::new() };
+        live.db
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS {child}; DROP TABLE IF EXISTS {table}; \
+                 CREATE TABLE {table} (id int PRIMARY KEY, name text, geom geometry(Geometry, 4326)); \
+                 INSERT INTO {table} VALUES (1, 'seed', ST_SetSRID(ST_MakePoint(1, 1), 4326)); \
+                 CREATE TABLE {child} () INHERITS ({table}); {first} \
+                 CREATE OR REPLACE FUNCTION pg_temp.copied() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                   IF NEW.name = '{word}' THEN INSERT INTO {child} VALUES (NEW.id, 'child', NEW.geom); END IF; RETURN NULL; END $$; \
+                 CREATE {kind} TRIGGER copied AFTER UPDATE ON {table} {when} FOR EACH ROW EXECUTE FUNCTION pg_temp.copied();"
+            ))
+            .unwrap();
+        let mut s = live.session();
+        s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        let set = |s: &mut Session, name: &str| {
+            s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": name})).unwrap();
+        };
+        set(&mut s, "oak");
+        let mark = s.notice_mark();
+        let saved = s.run("pg.saveEdits", &json!({"layer": "T"}));
+        let mut names = || -> Vec<String> {
+            live.db.query(format!("SELECT name FROM {table} ORDER BY 1").as_str(), &[]).unwrap().iter().map(|r| r.get(0)).collect()
+        };
+        if !at_commit {
+            let refused = saved.unwrap_err().to_string();
+            assert!(refused.contains("more than one row has the key 1") && refused.contains("Nothing was saved"), "{when_made}: {refused}");
+            assert_eq!(names(), if when_made == "before" { vec!["child", "seed"] } else { vec!["seed"] });
+            continue;
+        }
+        saved.unwrap();
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.iter().filter(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")).count(), 1, "{notices:?}");
+        set(&mut s, "elm");
+        let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err().to_string();
+        assert!(refused.contains("row 1 was changed"), "{refused}");
+        assert_eq!(names(), ["child", "oak"]);
+    }
 }
 
 /// When the rows can't be checked after the commit, the save stands and says so, and none of them

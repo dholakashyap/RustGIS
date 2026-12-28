@@ -3094,12 +3094,18 @@ impl PostgisSource {
                 }
                 params.push(Box::new(f.id.cast_signed()));
                 let sql = format!("UPDATE {from} SET {} WHERE {k} = ${}::int8", sets.join(", "), params.len());
-                if back.is_empty() {
-                    t.execute(sql.as_str(), &refs(&params))?;
-                } else if let Some(r) = t.query_opt(format!("{sql} RETURNING {}", back.join(", ")).as_str(), &refs(&params))?
-                    && let Err(field) = moments_held(&r, 0, &asked)
-                {
-                    return Ok(Err(self.moment_refused(&what(0, true, f), fields.get(field))));
+                let wrote = if back.is_empty() {
+                    t.execute(sql.as_str(), &refs(&params))?
+                } else {
+                    let rows = t.query(format!("{sql} RETURNING {}", back.join(", ")).as_str(), &refs(&params))?;
+                    if let Some(Err(field)) = rows.first().map(|r| moments_held(r, 0, &asked)) {
+                        return Ok(Err(self.moment_refused(&what(0, true, f), fields.get(field))));
+                    }
+                    rows.len() as u64
+                };
+                // Counted here too, as the read below leaves out rows the layer doesn't show.
+                if wrote > 1 {
+                    return Ok(Err(self.key_twice(f.id.cast_signed())));
                 }
                 saved.updated += 1;
                 written.insert(
@@ -3323,13 +3329,8 @@ impl PostgisSource {
                         return Ok(Err("The changes read back need too much memory. Nothing was saved. Save fewer edits at a time".into()));
                     };
                     remaining = left;
-                    // An inherited table can hold the key too: the update wrote its row as well, which
-                    // was neither loaded nor checked for conflicts.
                     if finals.insert(id, read).is_some() {
-                        return Ok(Err(format!(
-                            "{}: more than one row has the key {id} after writing (in a table that inherits from it, say). Nothing was saved",
-                            self.table.label()
-                        )));
+                        return Ok(Err(self.key_twice(id)));
                     }
                 }
                 if let Some(id) = keys.iter().find(|id| !finals.contains_key(id)) {
@@ -3353,11 +3354,10 @@ impl PostgisSource {
                             was.version = NO_VERSION;
                         }
                     }
-                    Some(late) if late.is_empty() => {}
-                    Some(late) => {
+                    Some((late, twice)) if late.is_empty() && twice.is_empty() => {}
+                    Some((late, twice)) => {
                         use postgres::fallible_iterator::FallibleIterator;
                         let mut missing: std::collections::HashSet<i64> = late.iter().copied().collect();
-                        let mut twice = Vec::new();
                         if let Ok(mut rows) = c.query_raw(read_sql.as_str(), [&late]) {
                             // An error ends the read: the rows not yet read stay missing.
                             while let Ok(Some(r)) = rows.next() {
@@ -3370,9 +3370,7 @@ impl PostgisSource {
                                 let Some(left) = remaining.saturating_add(was.bytes()).checked_sub(read.bytes()) else { continue };
                                 remaining = left;
                                 *was = read;
-                                if !missing.remove(&id) {
-                                    twice.push(id);
-                                }
+                                missing.remove(&id);
                             }
                         }
                         // Which of two rows with one key is the layer's can't be said.
@@ -3411,6 +3409,12 @@ impl PostgisSource {
         })?;
         // Refused: rolled back, nothing saved.
         outcome.map_err(DataError::Format)
+    }
+
+    /// Why [`Self::save`] refuses a key that more than one row has: a table that inherits from the
+    /// layer's can hold it too, in a row that was neither loaded nor checked for conflicts.
+    fn key_twice(&self, id: i64) -> String {
+        format!("{}: more than one row has the key {id} (in a table that inherits from it, say). Nothing was saved", self.table.label())
     }
 
     /// Why [`Self::save`] refuses a date-time of `what`: in its field's zone it is a moment past the
@@ -3549,19 +3553,31 @@ impl ReadBack {
 }
 
 /// The keys of the rows of `finals` that `sql` (key, version, place) no longer finds as they were
-/// read: written since, or gone. `None` when they couldn't all be looked at (an error, or Cancel).
-fn rows_moved(c: &mut postgres::Client, sql: &str, keys: &[i64], finals: &std::collections::HashMap<i64, ReadBack>) -> Option<Vec<i64>> {
+/// read (written since, or gone), and those more than one row has. `None` when they couldn't all be
+/// looked at (an error, or Cancel).
+fn rows_moved(
+    c: &mut postgres::Client,
+    sql: &str,
+    keys: &[i64],
+    finals: &std::collections::HashMap<i64, ReadBack>,
+) -> Option<(Vec<i64>, Vec<i64>)> {
     use postgres::fallible_iterator::FallibleIterator;
-    let mut moved: std::collections::HashSet<i64> = keys.iter().copied().collect();
+    // Those not found yet; found, whether as they were.
+    let mut left: std::collections::HashSet<i64> = keys.iter().copied().collect();
+    let (mut moved, mut twice) = (Vec::new(), std::collections::HashSet::new());
     let mut rows = c.query_raw(sql, [&keys]).ok()?;
     while let Some(r) = rows.next().ok()? {
         crate::progress::check().ok()?;
         let (id, version, place): (i64, i64, &str) = (r.try_get(0).ok()?, r.try_get(1).ok()?, r.try_get(2).ok()?);
-        if finals.get(&id).is_some_and(|was| was.version == version && was.place == place_hash(place)) {
-            moved.remove(&id);
+        if !left.remove(&id) {
+            twice.insert(id);
+        } else if finals.get(&id).is_none_or(|was| was.version != version || was.place != place_hash(place)) {
+            moved.push(id);
         }
     }
-    Some(moved.into_iter().collect())
+    moved.extend(left);
+    moved.retain(|id| !twice.contains(id));
+    Some((moved, twice.into_iter().collect()))
 }
 
 /// What a row's geometry lost as it was read.
