@@ -249,7 +249,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         }
         if saved.changed_unread > 0 {
             database.push(format!(
-                "{table} changed or deleted {} saved feature(s) as the save was committed, and they couldn't be read back. {LOAD_AGAIN}",
+                "{} saved feature(s) couldn't be read back from {table} after the save was committed, and may have been changed or deleted there. {LOAD_AGAIN}",
                 saved.changed_unread
             ));
         }

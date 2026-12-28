@@ -3208,6 +3208,20 @@ impl PostgisSource {
             if !gone.is_empty() {
                 saved.deleted =
                     usize::try_from(t.execute(format!("DELETE FROM {from} WHERE {k} = ANY($1::int8[])").as_str(), &[&gone])?).unwrap_or(0);
+                if saved.deleted > gone.len() {
+                    return Ok(Err(format!(
+                        "{}: more than one row has a key to delete (in a table that inherits from it, say). Nothing was saved",
+                        self.table.label()
+                    )));
+                }
+            }
+            // A trigger can give a new row's key to a second one, which the read below may leave out.
+            if !saved.inserted.is_empty() {
+                let new: Vec<i64> = saved.inserted.iter().map(|(_, id)| id.cast_signed()).collect();
+                let sql = format!("SELECT {k}::int8 FROM {from} WHERE {k} = ANY($1::int8[]) GROUP BY 1 HAVING count(*) > 1 LIMIT 1");
+                if let Some(r) = t.query_opt(sql.as_str(), &[&new])? {
+                    return Ok(Err(self.key_twice(r.try_get(0)?)));
+                }
             }
             // Read the final rows with their versions, after all write statements and their
             // immediate triggers (BEFORE and non-deferred AFTER triggers), so that one that can't be
@@ -3358,6 +3372,7 @@ impl PostgisSource {
                     Some((late, twice)) => {
                         use postgres::fallible_iterator::FallibleIterator;
                         let mut missing: std::collections::HashSet<i64> = late.iter().copied().collect();
+                        let (mut seen, mut twice) = (std::collections::HashSet::new(), twice);
                         if let Ok(mut rows) = c.query_raw(read_sql.as_str(), [&late]) {
                             // An error ends the read: the rows not yet read stay missing.
                             while let Ok(Some(r)) = rows.next() {
@@ -3365,6 +3380,11 @@ impl PostgisSource {
                                     break;
                                 }
                                 let Ok(id) = r.try_get::<_, i64>(0) else { continue };
+                                // (A second row with the key can come since `rows_moved` too.)
+                                if !seen.insert(id) {
+                                    twice.push(id);
+                                    continue;
+                                }
                                 let (Some(w), Some(was)) = (written.get(&id), finals.get_mut(&id)) else { continue };
                                 let Ok(read) = read_row(&r, id, w) else { continue };
                                 let Some(left) = remaining.saturating_add(was.bytes()).checked_sub(read.bytes()) else { continue };

@@ -1086,7 +1086,7 @@ fn postgis_readback_deferred_trigger_live() {
     let mark = s.notice_mark();
     s.run("pg.saveEdits", &layer).unwrap();
     let said = changed(&s, mark);
-    assert!(said.len() == 1 && said[0].contains("changed or deleted 1 saved feature(s)"), "{said:?}");
+    assert!(said.len() == 1 && said[0].contains("1 saved feature(s) couldn't be read back"), "{said:?}");
     set(&mut s, 1, "n", json!(7));
     let refused = s.run("pg.saveEdits", &layer).unwrap_err().to_string();
     assert!(refused.contains("row 2 was deleted"), "{refused}");
@@ -1170,6 +1170,46 @@ fn postgis_readback_twice_the_key_live() {
         let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err().to_string();
         assert!(refused.contains("row 1 was changed"), "{refused}");
         assert_eq!(names(), ["child", "oak"]);
+    }
+}
+
+/// A new row's key given to a second row as it is written, and a key to delete that two rows have,
+/// roll the save back too. (Both of the second rows have an empty shape, which the layer leaves out.)
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_twice_the_key_inserted_or_deleted_live() {
+    let Some(mut live) = ExportDb::open(&["twice_child", "twice_parent"]) else { return };
+    let (child, table) = (format!("public.{}", live.tables[0]), format!("public.{}", live.tables[1]));
+    let empty = "ST_GeomFromText('POINT EMPTY', 4326)";
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id serial PRIMARY KEY, name text, geom geometry(Geometry, 4326)); \
+             INSERT INTO {table} (name, geom) SELECT 'seed', ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 2) i; \
+             CREATE TABLE {child} () INHERITS ({table}); INSERT INTO {child} VALUES (1, 'child', {empty}); \
+             CREATE FUNCTION pg_temp.copied() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               INSERT INTO {child} VALUES (NEW.id, 'child', {empty}); RETURN NULL; END $$; \
+             CREATE TRIGGER copied AFTER INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.copied();"
+        ))
+        .unwrap();
+    let rows = |live: &mut ExportDb| -> i64 { live.db.query_one(format!("SELECT count(*) FROM {table}").as_str(), &[]).unwrap().get(0) };
+    let edits = [
+        (
+            "edit.addFeature",
+            json!({"layer": "T", "geometry": {"type": "Point", "coordinates": [5.0, 5.0]}}),
+            "more than one row has the key 3",
+        ),
+        ("edit.delete", json!({}), "more than one row has a key to delete"),
+    ];
+    for (command, args, why) in edits {
+        let mut s = live.session();
+        s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        s.run("select.byAttributes", &json!({"layer": "T", "where": "name = 'seed'"})).unwrap();
+        s.run(command, &args).unwrap();
+        let refused = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap_err().to_string();
+        assert!(refused.contains(why) && refused.contains("Nothing was saved"), "{refused}");
+        assert_eq!(rows(&mut live), 3, "{command}");
     }
 }
 
