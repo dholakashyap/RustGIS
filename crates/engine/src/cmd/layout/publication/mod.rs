@@ -477,10 +477,12 @@ fn publication_inner(
     // sized by the lines the page draws it in, which measures a line's ink.
     let broken_inner = |t: &str, w: f64, pt: f64, bold: bool, align: TextAlign, font: FontFamily, expand_sheet: bool| {
         let (t, w) = (if expand_sheet { fill(t) } else { t.to_string() }, w.max(1.0));
-        let width = |x: &str| match font {
-            FontFamily::Serif => crate::render::report::serif_width_mm(&drawn(x), pt as f32, bold),
-            FontFamily::Sans if !expand_sheet => crate::render::report::width_mm(x, pt as f32, bold),
-            FontFamily::Sans => crate::render::report::width_mm(&drawn(x), pt as f32, bold),
+        let width = |x: &str| {
+            let x = if expand_sheet { drawn(x) } else { x.to_string() };
+            match font {
+                FontFamily::Serif => crate::render::report::serif_width_mm(&x, pt as f32, bold),
+                FontFamily::Sans => crate::render::report::width_mm(&x, pt as f32, bold),
+            }
         };
         // A credit is drawn as written (#5303): its braces are its own.
         if !expand_sheet {

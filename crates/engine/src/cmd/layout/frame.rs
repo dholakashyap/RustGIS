@@ -572,7 +572,7 @@ pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before
     if *letter_spacing != 0.0
         || *font != FontFamily::Sans
         || font_name.is_some()
-        || (l.series.is_some() && written.contains("{page"))
+        || (l.series.is_some() && !now.literal && written.contains("{page"))
         || l.first_frame() != Some(frame)
     {
         return;
