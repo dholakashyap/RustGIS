@@ -336,6 +336,7 @@ fn a_default_export_names_no_vertical_system_the_heights_are_not_known_to_be_in(
         (unread, 7415, 28992),
         (of(Some(3.0), nap.clone()), 7415, 7415),
         (of(None, None), 7415, 7415),
+        (of(None, unknown()), 7415, 7415),
         (of(Some(3.0), unknown()), 28992, 28992),
         // Geographic 3D systems: heights above the ellipsoid are converted to the one written in.
         (of(Some(3.0), unknown()), 4979, 4326),

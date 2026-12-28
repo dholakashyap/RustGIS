@@ -542,7 +542,7 @@ pub fn default_export_in(ds: &Dataset, path: &str, project: Option<Crs>) -> (Crs
     if check_projected(&ext, p).is_err() {
         return in_wgs84(format!("that {}", unwritable(&ext, p)));
     }
-    let may_have_heights = || ds.crs_block.is_some() || ds.features.is_empty() || ds.features.rows().any(crate::has_height);
+    let may_have_heights = || ds.features.is_empty() || ds.features.rows().any(crate::has_height);
     if crate::names_other_heights(ds, p)
         && may_have_heights()
         && let Some(flat) = p.without_heights().filter(|&flat| check_projected(&ext, flat).is_ok())
@@ -550,7 +550,7 @@ pub fn default_export_in(ds: &Dataset, path: &str, project: Option<Crs>) -> (Crs
         return (
             flat,
             Some(format!(
-                "{path}: written in {}, the project's coordinate system ({}) without its vertical part, as {} has no system of its own and nothing says its heights are in that part; give a \"crs\" to write another",
+                "{path}: written in {}, the project's coordinate system ({}) without its vertical part, as {} has no system of its own and its heights aren't known to be in that part; give a \"crs\" to write another",
                 flat.label(),
                 p.label(),
                 ds.name
