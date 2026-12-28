@@ -689,9 +689,17 @@ fn origin(url: &str) -> &str {
     url.get(..end).unwrap_or(url)
 }
 
+/// Whether byte `at` of `text`, which starts with a query parameter, is in a quoted part of its
+/// value: after an odd number of quotes, plain or encoded, and before another.
+fn in_quotes(text: &str, at: usize) -> bool {
+    let quotes = |s: &str| s.matches('\'').count() + s.matches("%27").count();
+    let after = text.get(at..).and_then(|r| r.split('&').next()).unwrap_or_default();
+    quotes(text.get(..at).unwrap_or_default()) % 2 == 1 && quotes(after) > 0
+}
+
 /// A query's parameters, each with the separator before it. With `semicolons`, one also ends at a
 /// `;` that another `name=` follows, as WFS servers take it (`map=m;sortBy=name`); any other `;`
-/// is part of the value.
+/// is part of the value, as is one in a filter's quoted text (`CQL_FILTER=name='a;COUNT=1'`).
 fn query_params(q: &str, semicolons: bool) -> impl Iterator<Item = (char, &str)> {
     let mut rest = Some(('&', q));
     std::iter::from_fn(move || {
@@ -700,6 +708,7 @@ fn query_params(q: &str, semicolons: bool) -> impl Iterator<Item = (char, &str)>
             c == '&'
                 || (semicolons
                     && c == ';'
+                    && !in_quotes(text, i)
                     && text.get(i + 1..).is_some_and(|after| {
                         let name = after.find(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c))).unwrap_or(after.len());
                         name > 0 && after.get(name..).is_some_and(|r| r.starts_with('='))
@@ -6086,6 +6095,12 @@ impl Pages {
             {
                 self.finish(Some(crate::loss::Note::plain("the WFS pages overlap; the features read may be incomplete")))
             }
+            // A set `COUNT` asks for no total to check against, but what isn't known is still said.
+            None if matches!(self.phase, Phase::Linked { unordered: true, .. })
+                && self.features.iter().any(|f| feature_id(f).is_none()) =>
+            {
+                self.finish(Some(crate::loss::Note::plain(IDLESS_OVERLAP)))
+            }
             None => self.finish(None),
         }
     }
@@ -10221,6 +10236,7 @@ mod tests {
     fn wfs_linked_rows_without_ids_say_a_possible_overlap() {
         let v2 = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
         let v1 = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=1.1.0&REQUEST=GetFeature&TYPENAME=roads";
+        let counted = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=1000";
         let opaque = "https://wfs.example.org/wfs?cursor=page2";
         let kvp = "?service=wfs&request=getfeature&typenames=roads&startindex=2&count=2";
         let (idless, ids) = (r#"{"id":"r.1"},{"properties":{"a":1}}"#, r#"{"id":"r.1"},{"id":"r.2"}"#);
@@ -10233,6 +10249,10 @@ mod tests {
             (v1, "&sortBy=a", kvp, idless, r#"{"id":"r.1"},{"id":"r.3"}"#, true),
             (v1, "&sortBy=a", kvp, ids, r#"{"id":"r.1"},{"id":"r.3"}"#, false),
             (v1, "&sortBy=a", kvp, idless, r#"{"id":"r.3"}"#, false),
+            // A count of the user's own asks for no total.
+            (counted, "&sortBy=a", opaque, idless, r#"{"id":"r.3"}"#, true),
+            (counted, "&sortBy=a", opaque, ids, r#"{"id":"r.3"}"#, false),
+            (counted, "&sortBy=a", kvp, idless, r#"{"id":"r.3"}"#, false),
         ];
         for (url, sort, next, first, second, said) in cases {
             let url = format!("{url}{sort}");
@@ -10252,6 +10272,26 @@ mod tests {
             let overlap = note.iter().any(|n| n.loss.is_none() && n.text.contains("possible overlap in rows without ids"));
             assert_eq!(overlap, said, "{url} {next} {first}: {note:?}");
         }
+    }
+
+    /// A `;` in a filter's quoted text is the text's, plain or encoded, so such a read is still paged
+    /// and its filter sent whole.
+    #[test]
+    fn a_wfs_filters_quoted_semicolon_stays_in_it() {
+        let base = "https://x.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        for filter in ["name='a;COUNT=1'", "name='a%3BCOUNT=1'", "name=%27a;COUNT=1%27", "name='it''s;COUNT=1' AND b='c;d=2'"] {
+            for count in ["", "&COUNT=50000"] {
+                let url = format!("{base}{count}&CQL_FILTER={filter}");
+                assert_eq!(query_value(&url, "CQL_FILTER"), Some(filter));
+                assert!(is_wfs_query(&url), "{url}");
+                let page = wfs_page_url(&url, Some(5), 5, None);
+                assert_eq!(query_value(&page, "CQL_FILTER"), Some(filter), "{page}");
+                assert_eq!(query_value(&page, "COUNT"), Some("5"), "{page}");
+            }
+        }
+        // After the text, and by an apostrophe that opens none, it separates as before.
+        assert_eq!(query_value(&format!("{base}&CQL_FILTER=name='a';sortBy=b"), "sortBy"), Some("b"));
+        assert_eq!(query_value(&format!("{base}&map=O'Brien;sortBy=b"), "sortBy"), Some("b"));
     }
 
     /// Options after a `;` are read, kept and removed on their own in a WFS address, and only there.
