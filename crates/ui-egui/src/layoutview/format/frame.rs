@@ -23,7 +23,17 @@ fn section_rows(
     sections: &[Section],
     update: &dyn Fn(&mut RustGisApp, Value),
 ) -> Option<&'static str> {
-    let gaps = rustgis_engine::render::layout::sections_not_drawn(layout, &app.session.project.maps);
+    // On this thread: once per change (`LayoutView::section_gaps`), as the page itself is drawn, from
+    // the same polygons as thinned for the frame and a bounded number of places for each name.
+    let of = (layout.instance_id(), app.session.revision, rustgis_engine::map::source::generation());
+    let gaps = match &app.layout.section_gaps {
+        Some((was, gaps)) if *was == of => gaps.clone(),
+        _ => {
+            let gaps = std::rc::Rc::new(rustgis_engine::render::layout::sections_not_drawn(layout, &app.session.project.maps));
+            app.layout.section_gaps = Some((of, gaps.clone()));
+            gaps
+        }
+    };
     for s in sections {
         let set = |app: &mut RustGisApp, mut p: Value| {
             p["section"]["name"] = json!(s.name);

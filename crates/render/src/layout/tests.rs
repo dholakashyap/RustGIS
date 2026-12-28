@@ -11203,6 +11203,7 @@ fn section_lines_are_drawn_over_their_frame() {
     assert_eq!(gaps.iter().map(|g| (g.frame, g.section.as_str())).collect::<Vec<_>>(), vec![(1, "A")]);
     let note = |pages| sections_notice(&gaps.iter().cloned().map(|g| (g, 2)).collect(), pages).unwrap();
     assert_eq!(note(1).text, "1 section line(s) not drawn: 'A' of Frame (1): its place is outside the frame");
+    assert!(note(1).loss.is_some_and(|c| c == rustgis_data::loss::LossCode::DroppedSectionLine));
     assert!(note(5).text.contains("'A' of Frame (1) on 2 of 5 pages: "), "{}", note(5).text);
     assert_eq!(sections_notice(&BTreeMap::new(), 5), None);
     // A frame whose map is missing draws none of its own.

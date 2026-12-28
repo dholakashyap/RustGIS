@@ -420,7 +420,8 @@ pub fn sections_notice(gaps: &BTreeMap<SectionGap, usize>, pages: usize) -> Opti
 
 /// The part of [`sections_notice`] on the lines `what` is said of.
 fn gaps_said<'a>(gaps: impl Iterator<Item = (&'a SectionGap, &'a usize)>, what: &str, pages: usize) -> Option<String> {
-    // A line can be missing for one reason on some pages and another on others: one line still.
+    // A line can be missing for one reason on some pages and another on others: one line still. (One
+    // drawn without its names on some pages and not at all on others is in both parts of the notice.)
     let mut lines: BTreeMap<(u32, &str, &str), Vec<String>> = BTreeMap::new();
     for (g, on) in gaps {
         let on = if pages > 1 { format!(" on {on} of {pages} pages") } else { String::new() };
@@ -614,7 +615,6 @@ pub(super) fn draw_sections(
     for (s, trace) in sections {
         let at = |p: &(f64, f64)| (p.0 as f32 * k, p.1 as f32 * k);
         let (Some(a), Some(b)) = (trace.first().map(at), trace.last().map(at)) else { continue };
-        let free = s.line.path().is_some();
         let fitted = names_fitted(s, shape);
         let vertical = matches!(s.line, SectionLine::Vertical(_));
         let [first, second] = section_names(s);
@@ -653,8 +653,8 @@ pub(super) fn draw_sections(
             // do, so the credit keeps clear of every one, whichever end it is.
             // A vertical line's two names are one above the other: going left clears both, where
             // going above one can meet the other.
-            // Over the ground, by the half of the frame it is in.
-            let right = if free { cx > fw / 2.0 } else { vertical || inward < 0.0 };
+            // Where [`names_over_ground`] placed it, by the half of the frame it is in.
+            let right = vertical || if fitted { cx > fw / 2.0 } else { inward < 0.0 };
             let edge = if right { Edge::Right } else { Edge::Bottom };
             drawn.push((edge, [(cx - hw) / k, (cy - hh) / k, (cx + hw) / k, (cy + hh) / k]));
         }
