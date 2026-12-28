@@ -176,6 +176,23 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
         Scenario { name: "edits_24", what: "24 one-cell edits: Undo holds as much as its budget", cmds: edits(24), save: false },
         Scenario { name: "edits_32", what: "32 one-cell edits", cmds: edits(32), save: false },
         Scenario { name: "save", what: "1 one-cell edit, then save the project", cmds: edits(1), save: true },
+        // Every field changes: a copy that shares the points and the text columns (#5911).
+        Scenario {
+            name: "set_null",
+            what: "Set Values To Null in the 40 numeric fields, each with values changed in every part",
+            cmds: vec![
+                r#"gp.run={"tool":"setValuesToNull","params":{"input":"rows","values":SET_NULL,"output":"nulled"}}"#
+                    .replace("SET_NULL", &serde_json::Value::from((0..100).map(|i| i * 10_000).collect::<Vec<u32>>()).to_string()),
+            ],
+            save: false,
+        },
+        // The output copies every attribute of each point (#5504).
+        Scenario {
+            name: "hot_spot",
+            what: "Hot Spot Analysis of every point",
+            cmds: vec![r#"gp.run={"tool":"getisOrdGiStar","params":{"input":"rows","field":"f1","output":"hot"}}"#.into()],
+            save: false,
+        },
         // What a list of tiles holds once read beside the table, as a multiple of the layer (#4900).
         Scenario {
             name: "vpc",
