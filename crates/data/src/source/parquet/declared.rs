@@ -4,6 +4,7 @@
 //! (<https://github.com/opengeospatial/geoparquet/blob/v2.0.0/format-specs/geoparquet.md>,
 //! <https://github.com/apache/parquet-format/blob/apache-parquet-format-2.12.0/Geospatial.md>).
 
+use super::GeometryColumns;
 use super::{DataError, ParquetMetaData, Physical, Reproject, Result, crs_code, crs_id_code, is_crs84};
 use crate::loss::{LossCode, Note, Notes};
 use crate::raster::Crs;
@@ -178,7 +179,7 @@ impl Column {
                         {
                             return Err(other.err().unwrap_or_else(|| DataError::Format(NO_GEOMETRY.into())));
                         }
-                        let names: Vec<String> = geometry_columns(md).iter().map(|c| format!("'{}'", clip(c))).collect();
+                        let names: Vec<String> = geometry_columns(md).names.iter().map(|c| format!("'{}'", clip(c))).collect();
                         if let Err(e) = other
                             && names.is_empty()
                         {
@@ -193,7 +194,7 @@ impl Column {
                 }
             },
             None => {
-                let (leaf, name, plain_bbox, notes) = main?;
+                let (leaf, name, plain_bbox, notes) = main.map_err(|e| with_other_columns(e, md))?;
                 (leaf, name, plain_bbox, notes, false)
             }
         };
@@ -748,27 +749,48 @@ fn listed(md: &ParquetMetaData, geo: Option<&Value>) -> Vec<(usize, String)> {
 /// The geometry columns of a file, which open as layers of their own (`"layer"`): the main one
 /// first ([`main_column`]), then the others the `geo` metadata declares or whose native type is
 /// one, in the file's order. Does not resolve the primary column's coordinate system so a refused
-/// primary system cannot hide readable secondary columns. Empty for a file with no geometry column,
-/// an unsupported GeoParquet version, or a primary column that is not WKB binary.
-pub(super) fn geometry_columns(md: &ParquetMetaData) -> Vec<String> {
+/// primary system cannot hide readable secondary columns. When the primary column itself can't be
+/// read (a GeoArrow encoding, or a column that isn't there or isn't binary), the others alone, and
+/// none is the main one. Empty for a file with no geometry column or an unsupported GeoParquet
+/// version.
+pub(super) fn geometry_columns(md: &ParquetMetaData) -> GeometryColumns {
+    let none = GeometryColumns { names: Vec::new(), main: false };
     let geo = key(md, "geo").and_then(|v| serde_json::from_str::<Value>(v).ok()).filter(Value::is_object);
     if let Some(geo) = &geo
         && check_version(geo).is_err()
     {
-        return Vec::new();
+        return none;
     }
     let schema = md.file_metadata().schema_descr();
-    let Ok((leaf, main, _, _)) = main_column(md, geo.as_ref(), true) else { return Vec::new() };
-    if schema.column(leaf).physical_type() != Physical::BYTE_ARRAY {
-        return Vec::new();
+    let primary = geo.as_ref().and_then(|g| g.get("primary_column")).and_then(Value::as_str);
+    let main = main_column(md, geo.as_ref(), true)
+        .ok()
+        .filter(|(leaf, ..)| schema.column(*leaf).physical_type() == Physical::BYTE_ARRAY)
+        .map(|(_, name, ..)| name.to_string());
+    // Without a primary column named, a file with no main one is a table.
+    if main.is_none() && primary.is_none() {
+        return none;
     }
-    let mut out = vec![main.to_string()];
+    let declared = geo.as_ref().and_then(|g| g.get("columns"));
+    let is_main = main.is_some();
+    let mut names: Vec<String> = main.into_iter().collect();
     for (_, c) in listed(md, geo.as_ref()) {
-        if !out.contains(&c) {
-            out.push(c);
+        if !names.contains(&c) && check_encoding(declared.and_then(|d| d.get(&c))).is_ok() {
+            names.push(c);
         }
     }
-    out
+    GeometryColumns { names, main: is_main }
+}
+
+/// `error`, why the main geometry column can't be read, with the file's other ones that can be.
+fn with_other_columns(error: DataError, md: &ParquetMetaData) -> DataError {
+    let DataError::Unsupported(text) = error else { return error };
+    let columns = geometry_columns(md);
+    if columns.main || columns.names.is_empty() {
+        return DataError::Unsupported(text);
+    }
+    let names: Vec<String> = columns.names.iter().map(|c| format!("'{}'", clip(c))).collect();
+    DataError::Unsupported(format!("{text}, or name another of its geometry columns as the \"layer\" of Add Data: {}", names.join(", ")))
 }
 
 /// The column with the first of the usual names, among columns with their leaf index.
@@ -837,6 +859,7 @@ fn esri(crs: &Value) -> Option<Crs> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Layer;
     use super::super::{ParquetSource, projjson};
     use super::*;
     use crate::Geometry;
@@ -916,8 +939,10 @@ mod tests {
         let columns = [("geometry", geometry(Some("EPSG:26916"))), ("centroid", geometry(None))];
         let bytes = file(&columns, DEGREES, &[]);
         let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(bytes.clone())).unwrap();
-        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry", "centroid"]);
-        let open = |layer: Option<&str>| super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", layer, None);
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)).names, ["geometry", "centroid"]);
+        let open = |layer: Option<&str>| {
+            super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", layer.map(Layer::Listed), None)
+        };
         let said = |s: &dyn FeatureSource| s.info().notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
         let s = open(None).unwrap();
         assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t", Crs::from_epsg(26916).unwrap(), None));
@@ -940,7 +965,8 @@ mod tests {
         let web = Crs::from_epsg(3857).unwrap();
         let mut late = open(Some("centroid")).unwrap();
         assert!(late.assign_crs(web).unwrap());
-        let given = super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", Some("centroid"), Some(web));
+        let given =
+            super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", Some(Layer::Listed("centroid")), Some(web));
         for s in [late, given.unwrap()] {
             assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t (centroid)", web, Some("centroid")));
         }
@@ -957,20 +983,33 @@ mod tests {
         // name read the main column without renaming or recording a secondary column.
         let one = file(&[("geometry", geometry(None))], DEGREES, &[]);
         let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(one.clone())).unwrap();
-        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry"]);
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)).names, ["geometry"]);
         for (stem, picked) in [("t", Some("t")), ("t", Some("geometry")), ("geometry", Some("geometry"))] {
-            let s = super::super::open_any_shared(crate::source::Shared(Arc::new(one.clone())), stem, picked, None).unwrap();
+            let s =
+                super::super::open_any_shared(crate::source::Shared(Arc::new(one.clone())), stem, picked.map(Layer::Listed), None).unwrap();
             assert_eq!((s.info().name.as_str(), s.geometry_column()), (stem, None));
             assert_eq!(said(s.as_ref()), Vec::<String>::new());
         }
-        let e = super::super::open_any_shared(crate::source::Shared(Arc::new(one)), "t", Some("nope"), None).err().unwrap().to_string();
+        let e = super::super::open_any_shared(crate::source::Shared(Arc::new(one)), "t", Some(Layer::Listed("nope")), None)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(e.contains("no geometry column 'nope': its geometry columns are 'geometry'"), "{e}");
+        // Saved, a name is a column alone, never the file's.
+        let one = file(&[("geometry", geometry(None))], DEGREES, &[]);
+        let saved = |stem: &str, layer: &str| {
+            super::super::open_any_shared(crate::source::Shared(Arc::new(one.clone())), stem, Some(Layer::Saved(layer)), None)
+        };
+        assert_eq!(saved("t", "geometry").unwrap().info().name, "t");
+        let e = saved("centroid", "centroid").err().unwrap().to_string();
+        assert!(e.contains("no geometry column 'centroid': its geometry columns are 'geometry'"), "{e}");
         // A refused primary column CRS does not hide a readable secondary column.
         let mars_primary = [("geometry", geometry(Some("IAU_2015:49910"))), ("centroid", geometry(None))];
         let mars_bytes = file(&mars_primary, DEGREES, &[]);
         let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(mars_bytes.clone())).unwrap();
-        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry", "centroid"]);
-        let s = super::super::open_any_shared(crate::source::Shared(Arc::new(mars_bytes)), "t", Some("centroid"), None).unwrap();
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)).names, ["geometry", "centroid"]);
+        let s =
+            super::super::open_any_shared(crate::source::Shared(Arc::new(mars_bytes)), "t", Some(Layer::Listed("centroid")), None).unwrap();
         assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t (centroid)", Crs::LonLat, Some("centroid")));
     }
 

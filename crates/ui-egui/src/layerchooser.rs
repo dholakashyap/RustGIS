@@ -24,6 +24,8 @@ pub struct Chooser {
     pick: bool,
     /// Copy into the project or link to the file, for a file Add Data can link (`"link"`).
     link: Option<Link>,
+    /// The file's one layer, when it opens only by its name ([`named_layer`]).
+    only: Option<String>,
     /// A GeoParquet's nested columns, read as fields only when ticked (`"columns"`, #3889): each
     /// path with its kind, none ticked at first, as reading them takes memory for every row.
     columns: Vec<(String, String, bool)>,
@@ -64,6 +66,7 @@ impl Chooser {
             encoding: String::new(),
             pick: false,
             link: None,
+            only: None,
             columns: Vec::new(),
             opened,
             #[cfg(not(target_arch = "wasm32"))]
@@ -318,6 +321,7 @@ fn open_data(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
         encoding: String::new(),
         pick,
         link: None,
+        only: None,
         columns: Vec::new(),
         opened,
         #[cfg(not(target_arch = "wasm32"))]
@@ -458,10 +462,19 @@ fn add_chosen(app: &mut RustGisApp, path: &str, layers: &[String], linked: Optio
 /// file, but a package's one entry of a geodatabase in it by that entry ([`one_class`], #4687),
 /// as the whole geodatabase would be sized, and refused if over the memory budget.
 fn one_layer_request(path: &str, listed: Result<Value, String>) -> Value {
-    match listed.ok().and_then(|v| one_class(path, &v)) {
+    match listed.ok().and_then(|v| one_class(path, &v).or_else(|| named_layer(&v))) {
         Some(layer) => json!({"path": path, "layer": layer}),
         None => json!({"path": path}),
     }
+}
+
+/// The one layer of a listing that opens only by its name (`"named"`): of a GeoParquet whose main
+/// geometry column can't be read (#5341).
+fn named_layer(listing: &Value) -> Option<String> {
+    if listing["named"] != true || listing["count"].as_u64() != Some(1) {
+        return None;
+    }
+    listing["layers"][0].as_str().map(str::to_string)
 }
 
 /// The one layer a package's listing gives when its name is under a geodatabase in it
@@ -562,6 +575,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                         app.session.notify(text, false);
                     }
                 }
+                c.only = named_layer(&v);
                 // One that can't be read whole can only be linked.
                 c.link = v["link"]["copy"].as_bool().map(|copy| {
                     let rule = v["link"]["linked"] == true;
@@ -687,7 +701,10 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     if keys_free && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         cancel = true;
     }
-    if let Some(layers) = add {
+    if let Some(mut layers) = add {
+        if layers.is_empty() {
+            layers.extend(c.only.clone());
+        }
         let (path, folder) = (c.path.clone(), c.folder.clone());
         // A GeoJSON file's answer is always sent: it starts from its size, and `layer.addData` unasked
         // would decide by its count once it is read in place.
@@ -784,6 +801,18 @@ mod tests {
     use super::*;
     use rustgis_engine::{Project, Session};
 
+    /// A file's one layer that opens only by its name is added by it (#5341).
+    #[test]
+    fn a_layer_that_needs_its_name_is_added_by_it() {
+        let listing = json!({"count": 1, "layers": ["centroid"], "named": true});
+        assert_eq!(one_layer_request("b.parquet", Ok(listing.clone())), json!({"path": "b.parquet", "layer": "centroid"}));
+        let plain = json!({"count": 1, "layers": ["b"]});
+        assert_eq!(one_layer_request("b.parquet", Ok(plain.clone())), json!({"path": "b.parquet"}));
+        assert_eq!(named_layer(&plain), None);
+        // Several are chosen from.
+        assert_eq!(named_layer(&json!({"count": 2, "layers": ["a", "b"], "named": true})), None);
+    }
+
     /// A package's one listed layer under a geodatabase is added by it (#4687); one that is a
     /// dataset, a file, a listing of several, or a failed listing isn't.
     #[cfg(not(target_arch = "wasm32"))]
@@ -861,6 +890,7 @@ mod tests {
             encoding: String::new(),
             pick: true,
             link: None,
+            only: None,
             columns: Vec::new(),
             opened,
             #[cfg(not(target_arch = "wasm32"))]

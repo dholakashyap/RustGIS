@@ -5,10 +5,22 @@ use serde_json::json;
 
 use crate::{Project, Session};
 
+/// [`buildings`], with its main column `geometry` declared in a GeoArrow encoding, which isn't read.
+fn geoarrow_buildings() -> Vec<u8> {
+    let columns = json!({"geometry": {"encoding": "point", "geometry_types": ["Point"]}, "centroid": {"encoding": "WKB", "geometry_types": ["Point"]}});
+    buildings_with(false, columns)
+}
+
 /// Two buildings, each with its outline's point (`geometry`, the main column) and a `centroid`
 /// elsewhere, both declared in the `geo` metadata, and a number `n`. With `one`, the centroid
 /// column is left out.
 pub(super) fn buildings(one: bool) -> Vec<u8> {
+    let column = json!({"encoding": "WKB", "geometry_types": ["Point"]});
+    buildings_with(one, if one { json!({"geometry": column}) } else { json!({"geometry": column, "centroid": column}) })
+}
+
+/// [`buildings`], its `geo` metadata declaring `columns`.
+fn buildings_with(one: bool, columns: serde_json::Value) -> Vec<u8> {
     use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
     let message = if one {
         "message schema { required binary geometry; optional int32 n; }"
@@ -16,8 +28,6 @@ pub(super) fn buildings(one: bool) -> Vec<u8> {
         "message schema { required binary geometry; required binary centroid; optional int32 n; }"
     };
     let schema = std::sync::Arc::new(parquet::schema::parser::parse_message_type(message).unwrap());
-    let column = json!({"encoding": "WKB", "geometry_types": ["Point"]});
-    let columns = if one { json!({"geometry": column}) } else { json!({"geometry": column, "centroid": column}) };
     let geo = json!({"version": "1.1.0", "primary_column": "geometry", "columns": columns}).to_string();
     let props = parquet::file::properties::WriterProperties::builder()
         .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".to_string(), geo)]))
@@ -126,6 +136,70 @@ fn each_geometry_column_of_a_geoparquet_is_a_layer() {
     assert_eq!(first_point(&legacy_layer.load_all().unwrap()), (1.0, 2.0));
     assert_eq!(legacy_layer.source.as_ref().unwrap().table, None);
     assert!(legacy_layer.source.as_ref().unwrap().relinked(path.to_str().unwrap(), None).is_ok());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A project's layer linked to a geometry column the file no longer has is refused as the project
+/// reopens, as Repair refuses it, even when the file is named like the column (#5341).
+#[test]
+fn a_lost_geometry_column_isnt_the_file_named_like_it() {
+    let dir = std::env::temp_dir().join(format!("rustgis-parquet-lost-column-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("centroid.parquet");
+    std::fs::write(&path, buildings(false)).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "layer": "centroid", "stream": true})).unwrap();
+    let saved = serde_json::to_value(&s.project).unwrap().to_string();
+    let reopened = || {
+        let mut t = Session::new(Project::default());
+        t.run("project.openText", &json!({"text": saved})).unwrap();
+        let layer = t.map().layers.first().unwrap();
+        assert_eq!(layer.source.as_ref().unwrap().table.as_deref(), Some("centroid"));
+        layer.load_all().map(|ds| first_point(&ds))
+    };
+    assert_eq!(reopened().unwrap(), (10.0, 20.0));
+    std::fs::write(&path, buildings(true)).unwrap();
+    let e = reopened().unwrap_err();
+    assert!(e.contains("no geometry column 'centroid'"), "{e}");
+    // Added anew, the name is the file's, as `info.fileLayers` lists it.
+    let mut n = Session::new(Project::default());
+    n.run("layer.addData", &json!({"path": path, "layer": "centroid", "stream": true})).unwrap();
+    assert_eq!(first_point(&n.map().layers[0].load_all().unwrap()), (1.0, 2.0));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A file whose main geometry column can't be read lists the ones that can, each added by its
+/// name; without one it is refused, naming them (#5341).
+#[test]
+fn a_geoarrow_main_column_leaves_the_others_to_read() {
+    let dir = std::env::temp_dir().join(format!("rustgis-parquet-geoarrow-main-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("buildings.parquet");
+    std::fs::write(&path, geoarrow_buildings()).unwrap();
+    let mut s = Session::new(Project::default());
+    let listed = s.run("info.fileLayers", &json!({"path": path, "link": true})).unwrap();
+    assert_eq!((&listed["layers"], &listed["named"]), (&json!(["centroid"]), &json!(true)), "{listed}");
+    assert!(listed["link"].is_object(), "{listed}");
+    let e = s.run("layer.addData", &json!({"path": path})).unwrap_err();
+    assert!(e.contains("the GeoArrow encoding 'point'") && e.contains("\"layer\" of Add Data: 'centroid'"), "{e}");
+    for stream in [true, false] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path, "layer": "centroid", "stream": stream})).unwrap();
+        let layer = &s.map().layers[0];
+        assert_eq!(layer.name, "buildings (centroid)");
+        let ds = if stream { layer.load_all().unwrap() } else { layer.dataset.clone() };
+        assert_eq!(first_point(&ds), (10.0, 20.0));
+        if stream {
+            let text = serde_json::to_value(&s.project).unwrap().to_string();
+            let mut t = Session::new(Project::default());
+            t.run("project.openText", &json!({"text": text})).unwrap();
+            assert_eq!(first_point(&t.map().layers[0].load_all().unwrap()), (10.0, 20.0));
+        }
+    }
+    // A file whose main column is read says nothing of names.
+    std::fs::write(&path, buildings(false)).unwrap();
+    let listed = Session::new(Project::default()).run("info.fileLayers", &json!({"path": path})).unwrap();
+    assert!(listed["named"].is_null(), "{listed}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
