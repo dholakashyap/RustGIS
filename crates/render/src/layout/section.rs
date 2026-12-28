@@ -392,7 +392,7 @@ pub fn sections_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<SectionGap> {
                     Err(why) => Some((why, false)),
                     Ok(trace) => {
                         let named =
-                            s.line.path().is_none() || names_over_ground(s, &trace, size, name_bounds(&bounds, drawn, size)).is_some();
+                            !names_fitted(s, drawn) || names_over_ground(s, &trace, size, name_bounds(&bounds, drawn, size)).is_some();
                         (!named).then_some((NO_ROOM, true))
                     }
                 })
@@ -468,6 +468,11 @@ impl NameBox {
         NameBox { x0: x - hw, y0: y - hh, x1: x + hw, y1: y + hh }
     }
 
+    /// It less `by` on every side: a box that only touches an outline is in it.
+    fn within(self, by: f64) -> NameBox {
+        NameBox { x0: self.x0 + by, y0: self.y0 + by, x1: self.x1 - by, y1: self.y1 - by }
+    }
+
     fn centre(self) -> (f64, f64) {
         ((self.x0 + self.x1) / 2.0, (self.y0 + self.y1) / 2.0)
     }
@@ -481,6 +486,13 @@ impl NameBox {
 /// `None` for the whole box.
 fn name_bounds<'b>(cell: &'b std::cell::OnceCell<Bounds>, shape: Drawn, size: (f64, f64)) -> Option<&'b Bounds> {
     (!shape.is_box()).then(|| cell.get_or_init(|| Bounds::new(shape, size)))
+}
+
+/// Whether a section's names are placed by [`names_over_ground`]: those of one over the ground, and
+/// of one straight on the page that ends at the rim of a frame of another shape, which would cut
+/// them. (In one shaped by a layer's polygons it runs across the whole box, and is cut by them.)
+fn names_fitted(s: &Section, shape: Drawn) -> bool {
+    s.line.path().is_some() || matches!(shape, Drawn::Shape(shape) if *shape != FrameShape::Rectangle)
 }
 
 /// Where the names of a section over the ground go, drawn along `trace` on a frame `w` × `h` points:
@@ -497,7 +509,7 @@ fn names_over_ground(s: &Section, trace: &[(f64, f64)], (w, h): (f64, f64), shap
     let fitted = ((length as f32 - 2.0) / boxes_long).clamp(SECTION_NAME_LEAST, 1.0);
     let back: Vec<(f64, f64)> = trace.iter().rev().copied().collect();
     let fits = |b: &NameBox| {
-        b.x0 >= -1e-6 && b.y0 >= -1e-6 && b.x1 <= w + 1e-6 && b.y1 <= h + 1e-6 && shape.is_none_or(|shape| shape.holds_box(*b))
+        b.x0 >= -1e-6 && b.y0 >= -1e-6 && b.x1 <= w + 1e-6 && b.y1 <= h + 1e-6 && shape.is_none_or(|shape| shape.holds_box(b.within(1e-3)))
     };
     [fitted, 0.8, 0.6, SECTION_NAME_LEAST].into_iter().filter(|&k| k <= fitted).find_map(|k| {
         let px = full * k;
@@ -603,9 +615,10 @@ pub(super) fn draw_sections(
         let at = |p: &(f64, f64)| (p.0 as f32 * k, p.1 as f32 * k);
         let (Some(a), Some(b)) = (trace.first().map(at), trace.last().map(at)) else { continue };
         let free = s.line.path().is_some();
+        let fitted = names_fitted(s, shape);
         let vertical = matches!(s.line, SectionLine::Vertical(_));
         let [first, second] = section_names(s);
-        let (px, places) = if free {
+        let (px, places) = if fitted {
             let Some((px, places)) = names_over_ground(s, trace, size, name_bounds(&bounds, shape, size)) else { continue };
             // (The boxes as they were fitted: text measured at another size can be a little wider.)
             (px * k, places.map(|b| (b.centre(), b.x1 - b.x0)).map(|((x, y), w)| (x as f32 * k, y as f32 * k, w as f32 / 2.0 * k)))

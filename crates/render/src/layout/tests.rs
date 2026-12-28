@@ -10894,6 +10894,33 @@ fn a_ground_sections_names_are_in_the_shape_and_apart() {
     // One with room keeps its names at its ends.
     let got = names(rect, &[(100.0, 100.0), (300.0, 100.0)], 1.0);
     assert!((got[0][0] - 101.0).abs() < 0.1 && (got[1][2] - 299.0).abs() < 0.1, "{got:?}");
+    // One straight on the page near the rim of a circle: its names are within it too, and the same
+    // as before in a box.
+    for line in [SectionLine::Horizontal(at), SectionLine::Vertical(at)] {
+        let trace = if matches!(line, SectionLine::Horizontal(_)) {
+            vec![(156.4, 10.0), (243.6, 10.0)]
+        } else {
+            vec![(110.0, 56.4), (110.0, 143.6)]
+        };
+        let section = Section::new("A".into(), line);
+        let drawn = |shape| {
+            let mut pm = Canvas::new(400, 200).unwrap();
+            draw_sections(&mut pm, &[(&section, trace.clone())], 1.0, (w, h), Drawn::Shape(shape))
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect::<Vec<_>>()
+        };
+        let inside = |b: &[f32; 4]| {
+            [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].iter().all(|(x, y)| (x - 200.0).hypot(y - 100.0) <= 100.01)
+        };
+        let got = drawn(&FrameShape::Circle);
+        assert!(got.len() == 2 && got.iter().all(inside) && apart(&got[0], &got[1]), "{got:?}");
+        assert!(!drawn(&FrameShape::Rectangle).iter().all(inside));
+    }
+    // A box that only touches the side of a polygon is in it.
+    let low = [(100.0, 192.0), (300.0, 192.0)];
+    let all = [vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]];
+    assert_eq!(names(Drawn::Rings(&all), &low, 1.0), names(rect, &low, 1.0));
     // A polygon within another is no hole, so a name goes over its border; one cut out of it is.
     let square = |x0: f64, x1: f64, y0: f64, y1: f64| vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
     let small = square(0.265, 0.27, 0.49, 0.51);
