@@ -689,12 +689,32 @@ fn origin(url: &str) -> &str {
     url.get(..end).unwrap_or(url)
 }
 
-/// Whether byte `at` of `text`, which starts with a query parameter, is in a quoted part of its
-/// value: after an odd number of quotes, plain or encoded, and before another.
+/// Whether byte `at` of `text`, which starts with a query parameter, is in a quoted part of a
+/// filter: after a quote, plain or encoded, that another of its kind closes past `at`. Quotes in
+/// other parameters (`map=O'Brien`) are only text.
 fn in_quotes(text: &str, at: usize) -> bool {
-    let quotes = |s: &str| s.matches('\'').count() + s.matches("%27").count();
+    let name = text.split('=').next().unwrap_or_default();
+    if !["filter", "cql_filter"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+        return false;
+    }
+    let kinds = [["'", "%27"], ["\"", "%22"]];
+    // The first quote of `s`, of the kind given or of either: its kind, and what follows it.
+    let next = |s: &'_ str, kind: Option<usize>| -> Option<(usize, usize)> {
+        kinds
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| kind.is_none_or(|kind| kind == *k))
+            .flat_map(|(k, marks)| marks.iter().filter_map(move |m| s.find(m).map(|i| (i, k, i + m.len()))))
+            .min()
+            .map(|(_, k, end)| (k, end))
+    };
+    let (mut before, mut open) = (text.get(..at).unwrap_or_default(), None);
+    while let Some((kind, end)) = next(before, open) {
+        open = if open.is_some() { None } else { Some(kind) };
+        before = before.get(end..).unwrap_or_default();
+    }
     let after = text.get(at..).and_then(|r| r.split('&').next()).unwrap_or_default();
-    quotes(text.get(..at).unwrap_or_default()) % 2 == 1 && quotes(after) > 0
+    open.is_some_and(|kind| next(after, Some(kind)).is_some())
 }
 
 /// A query's parameters, each with the separator before it. With `semicolons`, one also ends at a
@@ -10270,7 +10290,14 @@ mod tests {
     #[test]
     fn a_wfs_filters_quoted_semicolon_stays_in_it() {
         let base = "https://x.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
-        for filter in ["name='a;COUNT=1'", "name='a%3BCOUNT=1'", "name=%27a;COUNT=1%27", "name='it''s;COUNT=1' AND b='c;d=2'"] {
+        for filter in [
+            "name='a;COUNT=1'",
+            "name='a%3BCOUNT=1'",
+            "name=%27a;COUNT=1%27",
+            "name='it''s;COUNT=1' AND b='c;d=2'",
+            "\"a;COUNT=1\"='it'",
+            "%22it's;COUNT=1%22=2",
+        ] {
             for count in ["", "&COUNT=50000"] {
                 let url = format!("{base}{count}&CQL_FILTER={filter}");
                 assert_eq!(query_value(&url, "CQL_FILTER"), Some(filter));
@@ -10283,6 +10310,12 @@ mod tests {
         // After the text, and by an apostrophe that opens none, it separates as before.
         assert_eq!(query_value(&format!("{base}&CQL_FILTER=name='a';sortBy=b"), "sortBy"), Some("b"));
         assert_eq!(query_value(&format!("{base}&map=O'Brien;sortBy=b"), "sortBy"), Some("b"));
+        // Nor does one in another parameter hide what follows it from its count or its sort.
+        let counted = format!("{base}&map=O'Brien;COUNT=1000;CQL_FILTER=name='a'");
+        assert_eq!(query_value(&counted, "COUNT"), Some("1000"));
+        assert_eq!(query_value(&counted, "CQL_FILTER"), Some("name='a'"));
+        let sorted = format!("{base}&sortBy=owner's;token=T;CQL_FILTER=name='a'");
+        assert_eq!(super::wfs_sort_param(&sorted), Some("sortBy=owner's"));
     }
 
     /// A service's own operation is left off its address beside `;` options too, and a sort ends at any
