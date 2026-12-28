@@ -689,32 +689,45 @@ fn origin(url: &str) -> &str {
     url.get(..end).unwrap_or(url)
 }
 
-/// Whether byte `at` of `text`, which starts with a query parameter, is in a quoted part of a
-/// filter: after a quote, plain or encoded, that another of its kind closes past `at`. Quotes in
-/// other parameters (`map=O'Brien`) are only text.
-fn in_quotes(text: &str, at: usize) -> bool {
-    let name = text.split('=').next().unwrap_or_default();
-    if !["filter", "cql_filter"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
-        return false;
+/// Where the query parameter that starts `text` ends, and the separator there ([`query_params`]). One
+/// pass: an address can be long and hostile.
+fn param_end(text: &str, semicolons: bool) -> Option<(usize, char)> {
+    let amp = text.find('&');
+    let whole = amp.and_then(|i| text.get(..i)).unwrap_or(text);
+    let end = amp.map(|i| (i, '&'));
+    if !semicolons || !whole.contains(';') {
+        return end;
     }
-    let kinds = [["'", "%27"], ["\"", "%22"]];
-    // The first quote of `s`, of the kind given or of either: its kind, and what follows it.
-    let next = |s: &'_ str, kind: Option<usize>| -> Option<(usize, usize)> {
-        kinds
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| kind.is_none_or(|kind| kind == *k))
-            .flat_map(|(k, marks)| marks.iter().filter_map(move |m| s.find(m).map(|i| (i, k, i + m.len()))))
-            .min()
-            .map(|(_, k, end)| (k, end))
-    };
-    let (mut before, mut open) = (text.get(..at).unwrap_or_default(), None);
-    while let Some((kind, end)) = next(before, open) {
-        open = if open.is_some() { None } else { Some(kind) };
-        before = before.get(end..).unwrap_or_default();
+    let name = whole.split('=').next().unwrap_or_default();
+    // Quotes in other parameters (`map=O'Brien`) are only text.
+    let mut quotes = ["filter", "cql_filter"].iter().any(|f| name.eq_ignore_ascii_case(f));
+    let mut at = 0;
+    while let Some(rest) = whole.get(at..).filter(|r| !r.is_empty()) {
+        // A quoted part, plain or encoded, ends at the next quote of its kind.
+        let kind =
+            [["'", "%27"], ["\"", "%22"]].into_iter().find_map(|k| k.into_iter().find(|m| rest.starts_with(m)).map(|m| (k, m.len())));
+        if quotes && let Some((kind, open)) = kind {
+            let after = rest.get(open..).unwrap_or_default();
+            let quote = |i: &usize| after.get(*i..).and_then(|r| kind.into_iter().find(|m| r.starts_with(m))).map(|m| i + m.len());
+            match after.char_indices().find_map(|(i, _)| quote(&i)) {
+                Some(close) => {
+                    at += open + close;
+                    continue;
+                }
+                // One that nothing closes is text, as are any after it.
+                None => quotes = false,
+            }
+        }
+        let named = |after: &str| {
+            let name = after.find(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c))).unwrap_or(after.len());
+            name > 0 && after.get(name..).is_some_and(|r| r.starts_with('='))
+        };
+        if rest.strip_prefix(';').is_some_and(named) {
+            return Some((at, ';'));
+        }
+        at += rest.chars().next().map_or(1, char::len_utf8);
     }
-    let after = text.get(at..).and_then(|r| r.split('&').next()).unwrap_or_default();
-    open.is_some_and(|kind| next(after, Some(kind)).is_some())
+    end
 }
 
 /// A query's parameters, each with the separator before it. With `semicolons`, one also ends at a
@@ -724,17 +737,7 @@ fn query_params(q: &str, semicolons: bool) -> impl Iterator<Item = (char, &str)>
     let mut rest = Some(('&', q));
     std::iter::from_fn(move || {
         let (sep, text) = rest?;
-        let end = text.char_indices().find(|&(i, c)| {
-            c == '&'
-                || (semicolons
-                    && c == ';'
-                    && !in_quotes(text, i)
-                    && text.get(i + 1..).is_some_and(|after| {
-                        let name = after.find(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c))).unwrap_or(after.len());
-                        name > 0 && after.get(name..).is_some_and(|r| r.starts_with('='))
-                    }))
-        });
-        let Some((at, c)) = end else {
+        let Some((at, c)) = param_end(text, semicolons) else {
             rest = None;
             return Some((sep, text));
         };
@@ -10307,6 +10310,14 @@ mod tests {
                 assert_eq!(query_value(&page, "COUNT"), Some("5"), "{page}");
             }
         }
+        // So it is for a filter that is itself after a `;`.
+        let after = "https://x.org/wfs?SERVICE=WFS;CQL_FILTER=name='a;COUNT=1'&REQUEST=GetFeature&TYPENAMES=roads";
+        assert_eq!(query_value(after, "CQL_FILTER"), Some("name='a;COUNT=1'"));
+        // Read once through, however many quotes and separators it has.
+        let long = format!("{base}&CQL_FILTER={}", "'a;b=\"'".repeat(200_000));
+        let started = std::time::Instant::now();
+        assert!(query_value(&long, "CQL_FILTER").is_some_and(|f| f.len() == 1_400_000));
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
         // After the text, and by an apostrophe that opens none, it separates as before.
         assert_eq!(query_value(&format!("{base}&CQL_FILTER=name='a';sortBy=b"), "sortBy"), Some("b"));
         assert_eq!(query_value(&format!("{base}&map=O'Brien;sortBy=b"), "sortBy"), Some("b"));
