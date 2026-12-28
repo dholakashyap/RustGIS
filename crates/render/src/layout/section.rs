@@ -607,7 +607,8 @@ pub(super) fn draw_sections(
         let [first, second] = section_names(s);
         let (px, places) = if free {
             let Some((px, places)) = names_over_ground(s, trace, size, name_bounds(&bounds, shape, size)) else { continue };
-            (px * k, places.map(|b| b.centre()).map(|(x, y)| (x as f32 * k, y as f32 * k)))
+            // (The boxes as they were fitted: text measured at another size can be a little wider.)
+            (px * k, places.map(|b| (b.centre(), b.x1 - b.x0)).map(|((x, y), w)| (x as f32 * k, y as f32 * k, w as f32 / 2.0 * k)))
         } else {
             // Half a name's box along the line, its text `px` pixels.
             let half_along = |px: f32, name: &str| if vertical { px * 0.8 } else { name_half(name, px) };
@@ -622,14 +623,15 @@ pub(super) fn draw_sections(
                 let inset = inward * (k + half_along(px, name)).min(length / 2.0);
                 if vertical { (inside(x, name_half(name, px), fw), y + inset) } else { (x + inset, inside(y, px * 0.8, fh)) }
             };
-            (px, [place(a, 1.0, &first), place(b, -1.0, &second)])
+            let [(ax, ay), (bx, by)] = [place(a, 1.0, &first), place(b, -1.0, &second)];
+            (px, [(ax, ay, name_half(&first, px)), (bx, by, name_half(&second, px))])
         };
         // Dark on a light colour, or one the map shows through, else white.
         let [r, g, b_, alpha] = s.color.0.map(f32::from);
         let ink = if alpha < 128.0 || 0.299 * r + 0.587 * g + 0.114 * b_ > 150.0 { INK } else { Rgba::rgb(255, 255, 255) };
         let [at_first, at_second] = places;
-        for ((cx, cy), inward, name) in [(at_first, 1.0, first), (at_second, -1.0, second)] {
-            let (hw, hh) = (name_half(&name, px), px * 0.8);
+        for ((cx, cy, hw), inward, name) in [(at_first, 1.0, first), (at_second, -1.0, second)] {
+            let hh = px * 0.8;
             if let Some(path) = Rect::from_ltrb(cx - hw, cy - hh, cx + hw, cy + hh).and_then(|r| rounded_rect(r, hh)) {
                 pm.fill_path(&path, &paint(s.color, 1.0), FillRule::Winding, Transform::identity(), None);
             }
