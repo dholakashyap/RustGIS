@@ -102,7 +102,7 @@ pub(super) fn path_points(path: &[Coord]) -> Vec<Coord> {
 
 /// A frame's outline as drawn, in its points, its sides listed by the rows of the frame they reach,
 /// so that a long section is checked against a layer's polygons without reading every side each time.
-struct Bounds {
+pub(super) struct Bounds {
     sides: Vec<[(f64, f64); 2]>,
     rows: Vec<Vec<usize>>,
     top: f64,
@@ -211,19 +211,19 @@ pub(super) fn section_trace(
     shape: Drawn,
     line: &SectionLine,
 ) -> Result<Vec<(f64, f64)>, &'static str> {
-    section_traces(map, cam, size, shape, std::slice::from_ref(line)).pop().unwrap_or(Err(TOO_SHORT))
+    section_traces(map, cam, size, shape, std::slice::from_ref(line), &Default::default()).pop().unwrap_or(Err(TOO_SHORT))
 }
 
-/// [`section_trace`] of each of a frame's section lines, its outline read once for them all, and only
-/// for one over the ground.
+/// [`section_trace`] of each of a frame's section lines, its outline read once for them all, into
+/// `bounds`, and only for one over the ground.
 pub(super) fn section_traces<'a>(
     map: &Map,
     cam: &rustgis_map::Camera,
     size: (f64, f64),
     shape: Drawn,
     lines: impl IntoIterator<Item = &'a SectionLine>,
+    bounds: &std::cell::OnceCell<Bounds>,
 ) -> Vec<Result<Vec<(f64, f64)>, &'static str>> {
-    let bounds = std::cell::OnceCell::new();
     let within = || bounds.get_or_init(|| Bounds::new(shape, size));
     lines.into_iter().map(|line| trace_within(map, cam, size, shape, line, within)).collect()
 }
@@ -385,7 +385,7 @@ pub fn sections_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<SectionGap> {
         };
         let bounds = std::cell::OnceCell::new();
         let whys: Vec<Option<(&'static str, bool)>> = match &shown {
-            Some((m, cam)) => section_traces(m, cam, size, drawn, sections.iter().map(|s| &s.line))
+            Some((m, cam)) => section_traces(m, cam, size, drawn, sections.iter().map(|s| &s.line), &bounds)
                 .into_iter()
                 .zip(sections)
                 .map(|(trace, s)| match trace {
