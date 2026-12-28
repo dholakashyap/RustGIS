@@ -891,19 +891,10 @@ fn endpoint(url: &str) -> String {
         return crate::login_address::inherit(url, &endpoint(bound.url));
     }
     let b = base(url);
-    let kept: Vec<&str> = url
-        .split('#')
-        .next()
-        .and_then(|u| u.split_once('?'))
-        .map(|(_, q)| q)
-        .unwrap_or("")
-        .split('&')
-        .filter(|kv| {
-            let k = kv.split_once('=').map(|(k, _)| k).unwrap_or(kv).to_ascii_lowercase();
-            !kv.is_empty() && !matches!(k.as_str(), "service" | "request" | "version" | "acceptversions" | "sections" | "f")
-        })
-        .collect();
-    if kept.is_empty() { b.to_string() } else { format!("{b}?{}", kept.join("&")) }
+    let q = url.split('#').next().and_then(|u| u.split_once('?')).map_or("", |(_, q)| q);
+    let operation = ["service", "request", "version", "acceptversions", "sections", "f"];
+    let kept = kept_params(q, |k| !operation.iter().any(|o| k.eq_ignore_ascii_case(o)));
+    if kept.is_empty() { b.to_string() } else { format!("{b}?{kept}") }
 }
 
 /// The part of an address before its query.
@@ -3892,12 +3883,12 @@ pub fn max_decoded_bytes() -> usize {
 
 /// A non-empty `sortBy=...` query parameter in `url`, in any case.
 /// A `;` separates here whatever the address, not only a WFS's ([`asks_wfs`]): this is copied from a
-/// service's address to its requests, which can go to another host, so what follows a `;` (a token,
-/// say) never rides along with `sortBy`.
+/// service's address to its requests, which can go to another host, so what follows a `;`, any `;`
+/// (a token, say), never rides along with `sortBy`.
 fn wfs_sort_param(url: &str) -> Option<&str> {
     let q = crate::login_address::inner(url).split('#').next().and_then(|u| u.split_once('?')).map_or("", |(_, q)| q);
     query_params(q, true)
-        .map(|(_, kv)| kv)
+        .map(|(_, kv)| kv.split(';').next().unwrap_or(kv))
         .find(|kv| kv.split_once('=').is_some_and(|(k, v)| k.eq_ignore_ascii_case("sortby") && !v.trim().is_empty()))
 }
 
@@ -10292,6 +10283,19 @@ mod tests {
         // After the text, and by an apostrophe that opens none, it separates as before.
         assert_eq!(query_value(&format!("{base}&CQL_FILTER=name='a';sortBy=b"), "sortBy"), Some("b"));
         assert_eq!(query_value(&format!("{base}&map=O'Brien;sortBy=b"), "sortBy"), Some("b"));
+    }
+
+    /// A service's own operation is left off its address beside `;` options too, and a sort ends at any
+    /// `;`.
+    #[test]
+    fn a_wfs_endpoint_and_sort_leave_what_a_semicolon_sets_apart() {
+        assert_eq!(super::endpoint("https://x.org/wfs?map=m;REQUEST=GetCapabilities&SERVICE=WFS"), "https://x.org/wfs?map=m");
+        assert_eq!(
+            super::endpoint("https://x.org/wfs?REQUEST=GetCapabilities;map=m&SERVICE=WFS&token=t"),
+            "https://x.org/wfs?map=m&token=t"
+        );
+        assert_eq!(super::endpoint("https://x.org/ows?map=a;b=c&SERVICE=WMS&f=json"), "https://x.org/ows?map=a;b=c");
+        assert_eq!(super::wfs_sort_param("https://x.org/wfs?SERVICE=WFS&sortBy=name;junk"), Some("sortBy=name"));
     }
 
     /// Options after a `;` are read, kept and removed on their own in a WFS address, and only there.
