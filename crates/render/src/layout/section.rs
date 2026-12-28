@@ -182,14 +182,21 @@ impl Bounds {
         })
     }
 
-    /// Whether it holds a whole box: its corners, its sides, and nothing of the outline within it
-    /// (a hole smaller than the box).
+    /// Whether it holds a whole box: its corners, its sides, and both sides of any of the outline
+    /// within it, which is then a border between polygons and not a hole smaller than the box.
     fn holds_box(&self, b: NameBox) -> bool {
         let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)];
         let within = |p: &(f64, f64)| p.0 > b.x0 && p.0 < b.x1 && p.1 > b.y0 && p.1 < b.y1;
         corners.iter().all(|&c| self.holds(c))
             && corners.iter().zip(corners.iter().cycle().skip(1)).all(|(&p, &q)| self.holds_piece(p, q))
-            && !self.reaching(self.row(b.y0), self.row(b.y1)).any(|[p, _]| within(p))
+            && self.reaching(self.row(b.y0), self.row(b.y1)).filter(|[p, _]| within(p)).all(|[p, q]| {
+                // Just off the side, by its first end.
+                let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+                let long = dx.hypot(dy);
+                let (off, on) = (1e-3 / long, (1e-3 / long).min(0.5));
+                let at = |k: f64| self.holds((p.0 + dx * on - dy * off * k, p.1 + dy * on + dx * off * k));
+                long <= 0.0 || (at(1.0) && at(-1.0))
+            })
     }
 }
 
@@ -497,25 +504,36 @@ fn names_over_ground(s: &Section, trace: &[(f64, f64)], (w, h): (f64, f64), shap
         let half = |name: &str| (f64::from(name_half(name, px)), f64::from(px) * 0.8);
         let [first, second] = &names;
         let (first, second) = (half(first), half(second));
-        // Either may have to make way for the other.
-        let place = |(one, a), (other, b)| {
-            let one = name_places(one, length, a, (w, h)).find(&fits)?;
-            Some((one, name_places(other, length, b, (w, h)).find(|p| !p.meets(one) && fits(p))?))
+        let firsts = || name_places(trace, length, first, (w, h), 1.0).filter(&fits);
+        let seconds = || name_places(&back, length, second, (w, h), -1.0).filter(&fits);
+        // Each at its best place, or where that leaves the other none, any two that are apart; of
+        // very many places, evenly some.
+        let best = firsts().next()?;
+        if let Some(other) = seconds().find(|p| !p.meets(best)) {
+            return Some((px, [best, other]));
+        }
+        let some = |all: Vec<NameBox>| {
+            let step = all.len().div_ceil(MOST_PLACES).max(1);
+            all.into_iter().step_by(step).collect::<Vec<_>>()
         };
-        let ends = ((trace, first), (back.as_slice(), second));
-        place(ends.0, ends.1).or_else(|| place(ends.1, ends.0).map(|(b, a)| (a, b))).map(|(a, b)| (px, [a, b]))
+        let (firsts, seconds) = (some(firsts().collect()), some(seconds().collect()));
+        firsts.iter().find_map(|a| Some((px, [*a, *seconds.iter().find(|b| !b.meets(*a))?])))
     })
 }
 
+/// The most places of each name tried with every one of the other's.
+const MOST_PLACES: usize = 512;
+
 /// The places tried for a name whose box is `half` as wide and high at the first end of `trace`,
-/// `length` points long, the best first, each inside the frame's box where it fits there.
-fn name_places(trace: &[(f64, f64)], length: f64, half: (f64, f64), (w, h): (f64, f64)) -> impl Iterator<Item = NameBox> {
+/// `length` points long, the best first, each inside the frame's box where it fits there. A line
+/// that never gets clear of the box is taken to leave towards `ahead` (right, or left).
+fn name_places(trace: &[(f64, f64)], length: f64, half: (f64, f64), (w, h): (f64, f64), ahead: f64) -> impl Iterator<Item = NameBox> {
     let (hw, hh) = half;
     let end = trace.first().copied().unwrap_or_default();
     // Along the line as it leaves this end: towards the first point clear of it.
     let toward = trace.iter().find(|p| (p.0 - end.0).hypot(p.1 - end.1) >= hw.max(hh)).or(trace.last()).copied().unwrap_or(end);
     let d = (toward.0 - end.0).hypot(toward.1 - end.1);
-    let (ux, uy) = if d > 0.0 { ((toward.0 - end.0) / d, (toward.1 - end.1) / d) } else { (1.0, 0.0) };
+    let (ux, uy) = if d > 0.0 { ((toward.0 - end.0) / d, (toward.1 - end.1) / d) } else { (ahead, 0.0) };
     // Inside the end by a point, but never past the line's middle.
     let inset = (1.0 + ux.abs() * hw + uy.abs() * hh).min(length / 2.0);
     let near = std::iter::once((end.0 + ux * inset, end.1 + uy * inset));

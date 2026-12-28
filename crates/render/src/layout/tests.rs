@@ -10875,9 +10875,37 @@ fn a_ground_sections_names_are_in_the_shape_and_apart() {
         let [a, b] = &got[..] else { panic!("two names: {got:?}") };
         assert!(apart(a, b), "{places:?}: {got:?}");
     }
+    // The best place for one name can leave the other none, where two others leave both room.
+    {
+        let trace = [(4.0, 3.5), (13.0, 3.5), (4.0, 3.5)];
+        let line = SectionLine::Path(vec![at; 3]);
+        let mut pm = Canvas::new(14, 7).unwrap();
+        let got = draw_sections(&mut pm, &[(&Section::new("I".into(), line), trace.to_vec())], 1.0, (14.0, 7.0), rect);
+        assert!(got.len() == 2 && apart(&got[0].1, &got[1].1), "{got:?}");
+    }
+    // One that stays by its start has a name on each side of it.
+    {
+        let trace = [(100.0, 100.0), (102.0, 100.0)].repeat(3).into_iter().chain([(100.0, 100.0)]).collect::<Vec<_>>();
+        let line = SectionLine::Path(vec![at; 3]);
+        let mut pm = Canvas::new(400, 200).unwrap();
+        let got = draw_sections(&mut pm, &[(&Section::new("A".into(), line), trace)], 1.0, (w, h), rect);
+        assert!(got.len() == 2 && got[0].1[0] >= 100.0 && got[1].1[2] <= 100.0, "{got:?}");
+    }
     // One with room keeps its names at its ends.
     let got = names(rect, &[(100.0, 100.0), (300.0, 100.0)], 1.0);
     assert!((got[0][0] - 101.0).abs() < 0.1 && (got[1][2] - 299.0).abs() < 0.1, "{got:?}");
+    // A polygon within another is no hole, so a name goes over its border; one cut out of it is.
+    let square = |x0: f64, x1: f64, y0: f64, y1: f64| vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    let small = square(0.265, 0.27, 0.49, 0.51);
+    let whole = square(0.05, 0.95, 0.05, 0.95);
+    let along = [(100.0, 100.0), (300.0, 100.0)];
+    let plain = names(Drawn::Rings(std::slice::from_ref(&whole)), &along, 1.0);
+    assert_eq!(names(Drawn::Rings(&[whole.clone(), small.clone()]), &along, 1.0), plain);
+    let hole: Vec<_> = small.into_iter().rev().collect();
+    // (Over the line's side, not on it: the line itself is still inside.)
+    let hole: Vec<_> = hole.into_iter().map(|(x, y)| (x, y - 0.025)).collect();
+    let moved = names(Drawn::Rings(&[whole, hole]), &along, 1.0);
+    assert!(moved.len() == 2 && moved[0] != plain[0] && moved[1] == plain[1], "{moved:?} {plain:?}");
     // A layer's polygon only a little wider than the line has no room for them.
     let slot = [vec![(0.1, 0.495), (0.9, 0.495), (0.9, 0.505), (0.1, 0.505)]];
     assert_eq!(names(Drawn::Rings(&slot), &[(100.0, 100.0), (300.0, 100.0)], 1.0), Vec::<[f32; 4]>::new());
