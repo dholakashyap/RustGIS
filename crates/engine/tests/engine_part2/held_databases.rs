@@ -1174,7 +1174,8 @@ fn postgis_readback_twice_the_key_live() {
 }
 
 /// A new row's key given to a second row as it is written, and a key to delete that two rows have,
-/// roll the save back too. (Both of the second rows have an empty shape, which the layer leaves out.)
+/// roll the save back too, though a trigger keeps another row so that as many go as were asked.
+/// (Both of the second rows have an empty shape, which the layer leaves out.)
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
@@ -1189,7 +1190,10 @@ fn postgis_twice_the_key_inserted_or_deleted_live() {
              CREATE TABLE {child} () INHERITS ({table}); INSERT INTO {child} VALUES (1, 'child', {empty}); \
              CREATE FUNCTION pg_temp.copied() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
                INSERT INTO {child} VALUES (NEW.id, 'child', {empty}); RETURN NULL; END $$; \
-             CREATE TRIGGER copied AFTER INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.copied();"
+             CREATE TRIGGER copied AFTER INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.copied(); \
+             CREATE FUNCTION pg_temp.keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF OLD.id = 2 THEN RETURN NULL; END IF; RETURN OLD; END $$; \
+             CREATE TRIGGER keep BEFORE DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.keep();"
         ))
         .unwrap();
     let rows = |live: &mut ExportDb| -> i64 { live.db.query_one(format!("SELECT count(*) FROM {table}").as_str(), &[]).unwrap().get(0) };
@@ -1199,7 +1203,7 @@ fn postgis_twice_the_key_inserted_or_deleted_live() {
             json!({"layer": "T", "geometry": {"type": "Point", "coordinates": [5.0, 5.0]}}),
             "more than one row has the key 3",
         ),
-        ("edit.delete", json!({}), "more than one row has a key to delete"),
+        ("edit.delete", json!({}), "more than one row has the key 1"),
     ];
     for (command, args, why) in edits {
         let mut s = live.session();

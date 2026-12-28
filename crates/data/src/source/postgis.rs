@@ -3206,13 +3206,17 @@ impl PostgisSource {
 
             let gone: Vec<i64> = edits.deletes.iter().map(|(k, _)| k.cast_signed()).collect();
             if !gone.is_empty() {
-                saved.deleted =
-                    usize::try_from(t.execute(format!("DELETE FROM {from} WHERE {k} = ANY($1::int8[])").as_str(), &[&gone])?).unwrap_or(0);
-                if saved.deleted > gone.len() {
-                    return Ok(Err(format!(
-                        "{}: more than one row has a key to delete (in a table that inherits from it, say). Nothing was saved",
-                        self.table.label()
-                    )));
+                use postgres::fallible_iterator::FallibleIterator;
+                // By key: a trigger can keep one row while another key takes two.
+                let mut left: std::collections::HashSet<i64> = gone.iter().copied().collect();
+                let sql = format!("DELETE FROM {from} WHERE {k} = ANY($1::int8[]) RETURNING {k}::int8");
+                let mut rows = t.query_raw(sql.as_str(), [&gone])?;
+                while let Some(r) = rows.next()? {
+                    let id = r.try_get(0)?;
+                    if !left.remove(&id) {
+                        return Ok(Err(self.key_twice(id)));
+                    }
+                    saved.deleted += 1;
                 }
             }
             // A trigger can give a new row's key to a second one, which the read below may leave out.
@@ -3357,9 +3361,10 @@ impl PostgisSource {
             // wrote one of the rows as the transaction committed left it at another place, with the
             // same version when the trigger has no exception block. Only such rows are read again,
             // along with any that another connection changed since: the layer then holds each as it
-            // is now, at its version. A row that can't be read, or checked, keeps what was sent, at
-            // a version no row has, so a later save finds a conflict instead of writing over what
-            // the database holds. Cancel ends the check the same way: the save is done.
+            // is now, at its version. A row that can't be read, or checked, keeps what was read
+            // before the commit, at a version no row has, so a later save finds a conflict instead of
+            // writing over what the database holds. Cancel ends the check the same way: the save is
+            // done.
             if !keys.is_empty() {
                 match rows_moved(c, &format!("SELECT {k}::int8, xmin::text::int8, {ROW_PLACE} FROM {from} WHERE {k} = ANY($1::int8[])"), &keys, &finals) {
                     None => {
