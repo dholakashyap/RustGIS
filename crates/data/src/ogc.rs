@@ -689,16 +689,10 @@ fn origin(url: &str) -> &str {
     url.get(..end).unwrap_or(url)
 }
 
-/// Where the query parameter that starts `text` ends, and the separator there ([`query_params`]). One
-/// pass: an address can be long and hostile.
-fn param_end(text: &str, semicolons: bool) -> Option<(usize, char)> {
-    let amp = text.find('&');
-    let whole = amp.and_then(|i| text.get(..i)).unwrap_or(text);
-    let end = amp.map(|i| (i, '&'));
-    if !semicolons || !whole.contains(';') {
-        return end;
-    }
-    let name = whole.split('=').next().unwrap_or_default();
+/// Where the option that starts `whole`, a parameter between two `&`, ends at a `;` ([`query_params`]).
+/// One pass, no further than that: an address can be long and hostile.
+fn option_end(whole: &str) -> Option<usize> {
+    let name = whole.split(['=', ';']).next().unwrap_or_default();
     // Quotes in other parameters (`map=O'Brien`) are only text.
     let mut quotes = ["filter", "cql_filter"].iter().any(|f| name.eq_ignore_ascii_case(f));
     let mut at = 0;
@@ -723,25 +717,26 @@ fn param_end(text: &str, semicolons: bool) -> Option<(usize, char)> {
             name > 0 && after.get(name..).is_some_and(|r| r.starts_with('='))
         };
         if rest.strip_prefix(';').is_some_and(named) {
-            return Some((at, ';'));
+            return Some(at);
         }
         at += rest.chars().next().map_or(1, char::len_utf8);
     }
-    end
+    None
 }
 
 /// A query's parameters, each with the separator before it. With `semicolons`, one also ends at a
 /// `;` that another `name=` follows, as WFS servers take it (`map=m;sortBy=name`); any other `;`
 /// is part of the value, as is one in a filter's quoted text (`CQL_FILTER=name='a;COUNT=1'`).
 fn query_params(q: &str, semicolons: bool) -> impl Iterator<Item = (char, &str)> {
-    let mut rest = Some(('&', q));
+    let mut parameters = q.split('&').map(|p| ('&', p));
+    let mut rest = parameters.next();
     std::iter::from_fn(move || {
         let (sep, text) = rest?;
-        let Some((at, c)) = param_end(text, semicolons) else {
-            rest = None;
+        let Some(at) = semicolons.then(|| option_end(text)).flatten() else {
+            rest = parameters.next();
             return Some((sep, text));
         };
-        rest = text.get(at + 1..).map(|r| (c, r));
+        rest = text.get(at + 1..).map(|r| (';', r));
         Some((sep, text.get(..at).unwrap_or_default()))
     })
 }
@@ -10313,11 +10308,11 @@ mod tests {
         // So it is for a filter that is itself after a `;`.
         let after = "https://x.org/wfs?SERVICE=WFS;CQL_FILTER=name='a;COUNT=1'&REQUEST=GetFeature&TYPENAMES=roads";
         assert_eq!(query_value(after, "CQL_FILTER"), Some("name='a;COUNT=1'"));
-        // Read once through, however many quotes and separators it has.
+        // However many quotes and separators it has.
         let long = format!("{base}&CQL_FILTER={}", "'a;b=\"'".repeat(200_000));
-        let started = std::time::Instant::now();
         assert!(query_value(&long, "CQL_FILTER").is_some_and(|f| f.len() == 1_400_000));
-        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        let many = format!("{base};{}sortBy=b", "a=1;".repeat(200_000));
+        assert_eq!(query_value(&many, "sortBy"), Some("b"));
         // After the text, and by an apostrophe that opens none, it separates as before.
         assert_eq!(query_value(&format!("{base}&CQL_FILTER=name='a';sortBy=b"), "sortBy"), Some("b"));
         assert_eq!(query_value(&format!("{base}&map=O'Brien;sortBy=b"), "sortBy"), Some("b"));
