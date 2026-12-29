@@ -2032,6 +2032,7 @@ fn export_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
     let mut inputs = layer_inputs(input, p)?;
     let mut seen = vec![root];
     // A PNG holds the first page only, so the layouts of later pages are never drawn.
+    // That page is always this report's own: a related report's pages come after the records.
     let png = ps(p, "path").is_some_and(|p| p.to_ascii_lowercase().ends_with(".png"));
     let first = first_page_layout(input, root);
     report_dependencies(input, root, &mut inputs, &mut seen, 0, &|layout| !png || first == Some(layout));
