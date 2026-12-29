@@ -360,6 +360,17 @@ fn the_measure_menu_marks_the_tool_in_use() {
     h.get_by_role_and_label(Role::RadioButton, "Measure Distance").click();
     h.step();
     assert_eq!(h.state().session.tool.code(), "measure");
+    // The menu holds the units too, so the pick leaves it open for them, and so does theirs.
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_role_and_label(Role::RadioButton, "Imperial").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().ui.measurement_imperial);
+    let row = h.get_by_role_and_label(Role::RadioButton, "Measure Distance");
+    assert_eq!(row.accesskit_node().toggled(), Some(Toggled::True), "still open, and marked");
 }
 
 #[test]
