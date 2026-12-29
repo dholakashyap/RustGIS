@@ -2304,6 +2304,26 @@ fn permission_policy_a_report_s_page_with_web_tiles_reaches_the_network() {
     assert_eq!(refused(&s), (false, [false; 3]));
     s.run("layout.update", &json!({"element":frame,"theme":"Web"})).unwrap();
     assert_eq!(refused(&s), (true, [false, true, true]), "the theme's tiles");
+
+    // A PNG holds the first page only: the tiled layout counts when it is that page, not after a
+    // text page, after the records or in an appended report. A PDF holds every page.
+    for (name, first) in [("Text first", "text"), ("Records first", "records"), ("Layout gone", "gone")] {
+        s.run("report.new", &json!({"layer":"Cities","name":name})).unwrap();
+        if first == "text" {
+            s.run("report.supplementalPage", &json!({"report":name,"title":"About"})).unwrap();
+        } else if first == "gone" {
+            s.run("layout.new", &json!({"name":"Gone","template":"blank"})).unwrap();
+            s.run("report.existingTemplate", &json!({"report":name,"layout":"Gone","end":false})).unwrap();
+        }
+        s.run("report.existingTemplate", &json!({"report":name,"layout":"Page","end":first == "records"})).unwrap();
+    }
+    s.run("layout.remove", &json!({"layout":"Gone"})).unwrap();
+    for (name, png) in [("Paged", true), ("Layout gone", true), ("Text first", false), ("Records first", false), ("Main", false)] {
+        for (file, needs) in [("rustgis-never.png", png), ("rustgis-never.PNG", png), ("rustgis-never.pdf", true)] {
+            let call = Call::command("report.export", json!({"report":name,"path":std::env::temp_dir().join(file)}));
+            assert_eq!(matches!(s.review(&scope, &call), Outcome::Refused(_)), needs, "{name} to {file}");
+        }
+    }
 }
 
 /// In-memory range reads need Network, while local paths and external drivers retain Files.

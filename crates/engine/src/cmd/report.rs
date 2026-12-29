@@ -2031,11 +2031,34 @@ fn export_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
     let root = index_input(input, p)?;
     let mut inputs = layer_inputs(input, p)?;
     let mut seen = vec![root];
-    report_dependencies(input, root, &mut inputs, &mut seen, 0);
+    // A PNG holds the first page only, so the layouts of later pages are never drawn.
+    let png = ps(p, "path").is_some_and(|p| p.to_ascii_lowercase().ends_with(".png"));
+    let first = first_page_layout(input, root);
+    report_dependencies(input, root, &mut inputs, &mut seen, 0, &|layout| !png || first == Some(layout));
     Ok(inputs)
 }
+/// The layout that is report `i`'s first page, or none when a text page or the records come first,
+/// as `blocks` orders them. An appended report always comes after the records.
+fn first_page_layout(input: &impl super::InputSource, i: usize) -> Option<usize> {
+    let context = input.input_context();
+    let s = &context;
+    s.project.reports.get(i)?.sections.iter().find_map(|sec| match sec {
+        Section::Page { end: false, .. } => Some(None),
+        // One whose layout is gone draws no page.
+        Section::Layout { layout, end: false } => s.project.layouts.iter().position(|l| l.name.eq_ignore_ascii_case(layout)).map(Some),
+        _ => None,
+    })?
+}
 /// The same bounded related-report graph as blocks, without building rows or reading pictures.
-fn report_dependencies(input: &impl super::InputSource, i: usize, inputs: &mut super::Inputs, seen: &mut Vec<usize>, depth: usize) {
+/// `drawn` says whether the export draws a layout, by its index.
+fn report_dependencies(
+    input: &impl super::InputSource,
+    i: usize,
+    inputs: &mut super::Inputs,
+    seen: &mut Vec<usize>,
+    depth: usize,
+    drawn: &impl Fn(usize) -> bool,
+) {
     let context = input.input_context();
     let s = &context;
     let Some(report) = s.project.reports.get(i) else { return };
@@ -2056,7 +2079,9 @@ fn report_dependencies(input: &impl super::InputSource, i: usize, inputs: &mut s
                 }
             }
             Section::Layout { layout, .. } => {
-                if let Some(li) = s.project.layouts.iter().position(|l| l.name.eq_ignore_ascii_case(layout)) {
+                if let Some(li) = s.project.layouts.iter().position(|l| l.name.eq_ignore_ascii_case(layout))
+                    && drawn(li)
+                {
                     inputs.extend(super::layout::render_inputs_at(input, li));
                 }
             }
@@ -2065,7 +2090,7 @@ fn report_dependencies(input: &impl super::InputSource, i: usize, inputs: &mut s
                     && !seen.contains(&j)
                 {
                     seen.push(j);
-                    report_dependencies(input, j, inputs, seen, depth + 1);
+                    report_dependencies(input, j, inputs, seen, depth + 1, drawn);
                 }
             }
             _ => {}
