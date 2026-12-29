@@ -683,7 +683,7 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
         // The tool and the units are two settings, so a pick leaves the menu open.
         let menu = holds_settings(|ui, app| {
             for tool in [Tool::Measure, Tool::MeasureArea] {
-                let row = choice_row(ui, app.session.tool == tool, tl!(tool.label()));
+                let row = ui.radio(app.session.tool == tool, tl!(tool.label()));
                 if row.clicked() {
                     let _ = app.run("tool.set", json!({"tool": tool.code()}));
                     app.map.cancel_sketch();
@@ -693,7 +693,7 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
             ui.separator();
             ui.label(tl!("Measurement units"));
             for (imperial, units, label) in [(false, "metric", "Metric"), (true, "imperial", "Imperial")] {
-                let row = choice_row(ui, app.ui.measurement_imperial == imperial, tl!(label));
+                let row = ui.radio(app.ui.measurement_imperial == imperial, tl!(label));
                 if row.clicked() {
                     let _ = app.run("ui.measurementUnits", json!({"units": units}));
                 }
