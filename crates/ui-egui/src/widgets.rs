@@ -788,7 +788,21 @@ pub(crate) fn small_split_menu(
 
 /// A large button that opens a menu.
 pub fn big_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
-    let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
+    big_tool_menu(ui, app, icon, label, desc, false, menu);
+}
+
+/// [`big_menu`] for a menu of map tools, lit as a tool's own button is while `active`, one of them
+/// is the tool in use.
+pub fn big_tool_menu(
+    ui: &mut Ui,
+    app: &mut RustGisApp,
+    icon: &str,
+    label: &str,
+    desc: &str,
+    active: bool,
+    menu: impl FnOnce(&mut Ui, &mut RustGisApp),
+) {
+    let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, active, true);
     show_menu(&resp, egui::PopupCloseBehavior::CloseOnClick, |ui| menu(ui, app));
 }
 
