@@ -1270,8 +1270,38 @@ The View tab adds effects drawn over the map: **Illumination** (day and night sh
 with twilight), **Weather** (haze, fog, rain, snow), **Visual Effect** (vignette, edges, the stars around the globe), **Camera
 Effect** (tilt-shift blur, film grain) and **Postprocessing** (brightness, contrast, saturation,
 sepia). The **Color Vision** simulator shows the map as people with protanopia, deuteranopia,
-tritanopia or achromatopsia see it (on screen only; exports are untouched). **View › Display ›
-Graticule** (`map.graticule`) draws a graticule over the basemap; its arrow picks the type, and
+tritanopia or achromatopsia see it (on screen only; exports are untouched).
+
+`map.checkColors` (for scripts and agents; no button yet) lists the colours that are hard to tell
+apart, without changing the project. It checks the symbols as they are drawn at the map's scale, in
+normal vision and as people with protanopia, deuteranopia and tritanopia see them, and judges each
+by the worst (`vision` picks others; achromatopsia, as in a black and white print, is checked only
+when it is asked for, as lightness alone tells few classes apart). It makes three checks:
+
+- `alike`: two classes of a Unique Values layer less than 8 apart in OKLab, where black and white
+  are 100 apart. Polygon classes that touch each other come first. Lines of which one is twice as
+  wide, points with another marker or half as large again, and polygons with a pattern are told
+  apart by that. The classes of Graduated Colors are meant to be close, and aren't compared.
+- `contrast`: a line or a marker with a contrast ratio under 3:1 (WCAG 2.2, 1.4.11) to what is
+  drawn under it. That is looked up in the polygon layers below at up to 200 of each class's
+  features, at a line's middle vertex; where there is none, it is the basemap's land colour. The
+  best of its strokes, or of its fill and outline, counts. `features` says at how many of the
+  `lookedUp` ones that is so, and `classFeatures` how many the class has.
+- `area`: the same for a polygon, by its fill or its outline.
+
+Each problem gives the two classes and colours, the value in each colour vision, and what can be
+done about it. `notChecked` names what it can't judge, and why: images, tiles, a layer coloured by
+an expression, blended, extruded or drawn as a heat map, and features that lie on one. It judges
+the symbols' colours, not the drawn pixels, and is no certificate of conformance. Example:
+`map.checkColors={"layers": "Land use"}` answers, say, `{"problems": [{"check": "alike", "layer":
+"Land use", "layerId": 3, "class": "Farm", "color": "#D6604D", "other": {"layer": "Land use",
+"layerId": 3, "class": "Forest", "color": "#78963C"}, "value": 1.1, "needed": 8.0, "vision":
+"deuteranopia", "byVision": {"normal": 20.3, "protanopia": 9.5, "deuteranopia": 1.1, "tritanopia":
+21.8}, "touching": true, "advice": "make one of them clearly lighter or darker, or give it a
+pattern"}], "problemCount": 1, "truncated": false, "notChecked": []}`. In the app the work is on a
+thread of its own, with progress and **Cancel**.
+
+**View › Display › Graticule** (`map.graticule`) draws a graticule over the basemap; its arrow picks the type, and
 picking one shows it:
 
 - **Latitude and Longitude** (the default): parallels and meridians, more of them as you zoom in.

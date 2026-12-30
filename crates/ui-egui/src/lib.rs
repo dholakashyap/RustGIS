@@ -2657,6 +2657,15 @@ fn label_report_said(app: &mut RustGisApp, landed: Landed) {
     app.session.notify(text, false);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn color_check_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    let problems = v.get("problemCount").and_then(Value::as_u64).unwrap_or(0).to_string();
+    let not_checked = v.get("notChecked").and_then(Value::as_array).map_or(0, Vec::len).to_string();
+    let args = [("problems", &*problems), ("layers", &*not_checked)];
+    app.session.notify(i18n::fmt("Check Map Colors: {problems} problems found, {layers} layers not fully checked", &args), false);
+}
+
 impl RustGisApp {
     /// The layer to export: `layer` (an id or name, as commands take it; the dialog's is checked
     /// against its `instance`, so a reused id isn't taken for it), else the active layer.
@@ -6014,6 +6023,11 @@ impl RustGisApp {
                 return self.dispatch_background_start(command, params, |app, command, params| {
                     analysispane::start_from_dispatch(app, command, name, params)
                 });
+            }
+            // It compares every class's colours and looks up what lies under them (#6286).
+            if id == "map.checkColors" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run_then(self, "map.checkColors", params, Some(color_check_said));
             }
             // Placing labels and building annotations can hold the window even when all
             // features are already in memory (#4601).

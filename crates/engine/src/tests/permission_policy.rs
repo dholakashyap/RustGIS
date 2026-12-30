@@ -5035,6 +5035,7 @@ fn scoped_background_read_declarations_have_the_reviewed_ids() {
             "labels.report",
             "layer.pasteSymbology",
             "layer.sizeBy",
+            "map.checkColors",
             "map.reloadTiles",
             "map.repairTiles",
             "raster.gcpFit",

@@ -1071,6 +1071,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     s.run("layer.addData", &json!({"path": out("towns.shp"), "name": "towns in place", "stream": true})).unwrap();
     read(&s, "layer.loadAll", &json!({"layer": "towns in place"}));
     read(&s, "labels.convert", &json!({"layer": "towns in place"}));
+    // The colours of the map's symbols, each compared with what is drawn under it.
+    read(&s, "map.checkColors", &json!({}));
     // The same on a layer held in memory: its labels are placed on the thread too.
     read(&s, "labels.convert", &json!({"layer": "Cities"}));
     // The report draws the same frame, and reads nothing it doesn't count.

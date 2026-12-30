@@ -887,6 +887,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "analysis.simulate") => tl_raw!("Simulation"),
         (true, "labels.report") => tl_raw!("Label Report"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "map.checkColors") => tl_raw!("Check Map Colors"),
         (true, "cache.fill" | "cache.auto") => tl_raw!("Fill Cache"),
         (true, "plugin.prepare") => tl_raw!("Prepare Plugin Environment"),
         (true, "zarr.reduce") => tl_raw!("Summarise Zarr Over Time"),
@@ -3843,6 +3844,19 @@ mod tests {
         assert!(error.contains("background worker could not start"), "{error}");
         assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
         assert!(app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
+    }
+
+    #[test]
+    fn colours_are_checked_on_the_worker_and_nothing_changes() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let (mark, undo) = (app.session.notice_mark(), app.session.undo_depth());
+        let started = app.run_by_user("map.checkColors", Value::Null).unwrap();
+        assert_eq!(started["started"], "Check Map Colors");
+        landed(&mut app, 60);
+        let said = app.session.notices_since(mark);
+        assert!(said.iter().any(|n| n.text.starts_with("Check Map Colors: ")), "{said:?}");
+        assert_eq!(app.session.undo_depth(), undo);
     }
 
     #[test]

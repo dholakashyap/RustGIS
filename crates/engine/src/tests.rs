@@ -115,6 +115,7 @@ mod missing_codes;
 mod cancellation;
 #[path = "tests/change_notices.rs"]
 mod change_notices;
+mod check_colors;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/refused_download.rs"]
