@@ -141,6 +141,40 @@ fn what_differs_in_more_than_colour_is_told_apart() {
 }
 
 #[test]
+fn a_line_without_a_width_is_not_told_apart_by_it() {
+    let mut s = paper();
+    let line = |y: f64| Geometry::Line(vec![vec![Coord::new(0.0, y), Coord::new(1.0, y)]]);
+    let roads = classed(&mut s, "roads", GeometryType::Polyline, &[("a", RED), ("b", GREEN)], vec![("a", line(0.0)), ("b", line(1.0))]);
+    let set = |s: &mut Session, width: f32| {
+        if let Renderer::Unique { class_strokes, .. } = &mut s.map_mut().layer_mut(roads).unwrap().renderer {
+            class_strokes.insert("b".into(), vec![rustgis_map::symbology::LineStroke { width: Some(width), ..Default::default() }]);
+        }
+    };
+    set(&mut s, 0.0);
+    assert_eq!(pairs(&check(&mut s, json!({})), "alike"), [pair("a", "b")]);
+    set(&mut s, 3.0);
+    assert_eq!(pairs(&check(&mut s, json!({})), "alike"), []);
+}
+
+#[test]
+fn only_what_covers_an_area_hides_what_is_under_it() {
+    let mut s = paper();
+    let line = Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]]);
+    let rails = classed(&mut s, "rails", GeometryType::Polyline, &[("rail", RED)], vec![("rail", line)]);
+    s.map_mut().layer_mut(rails).unwrap().symbol_by.stroke = Some("'#ff0000'".into());
+    let mask = classed(&mut s, "mask", GeometryType::Polygon, &[("m", RED)], vec![("m", square(5.0, 5.0, 1.0))]);
+    classed(&mut s, "sites", GeometryType::Point, &[("x", WHITE)], vec![("x", Geometry::Point(Coord::new(0.5, 0.5)))]);
+    // The place is in the extent of the lines, whose colour isn't known, but on the basemap.
+    let found = check(&mut s, json!({"layers": "sites"}));
+    assert_eq!((pairs(&found, "contrast"), &found["notChecked"]), (vec![pair("x", "-")], &json!([])), "{found}");
+    // An inverted layer fills all but its polygons.
+    s.map_mut().layer_mut(mask).unwrap().inverted = true;
+    let found = check(&mut s, json!({"layers": "sites"}));
+    assert_eq!(pairs(&found, "contrast"), [], "{found}");
+    assert!(found["notChecked"][0]["reason"].as_str().unwrap().starts_with("1 of the 1 features looked up"), "{found}");
+}
+
+#[test]
 fn a_line_is_compared_with_the_areas_it_crosses() {
     let mut s = paper();
     let line = |y: f64| Geometry::Line(vec![vec![Coord::new(0.1, y), Coord::new(0.5, y), Coord::new(0.9, y)]]);

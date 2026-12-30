@@ -252,6 +252,10 @@ fn answer(job: &Job) -> CmdResult {
                     }
                     continue;
                 }
+                // Only what covers an area is looked at for the layers above it.
+                if !job.asked(l) && !covers(l) {
+                    continue;
+                }
                 match judged(&job.map, l, scale)? {
                     Ok(j) => {
                         if l.is_streamed() {
@@ -263,7 +267,10 @@ fn answer(job: &Job) -> CmdResult {
                     }
                     Err(Some(why)) => {
                         skip(&mut not_checked, l, &["alike", "contrast", "area"], why);
-                        items.push(Item::Unknown(Some(l.extent())));
+                        if covers(l) {
+                            // An inverted layer fills all that is outside its polygons.
+                            items.push(Item::Unknown((!l.inverted).then(|| l.extent())));
+                        }
                     }
                     // It has nothing to draw.
                     Err(None) => {}
@@ -302,6 +309,12 @@ fn answer(job: &Job) -> CmdResult {
     let count = problems.count;
     let rows: Vec<Value> = problems.kept.into_iter().map(|p| p.row).collect();
     Ok(json!({"truncated": rows.len() < count, "problems": rows, "problemCount": count, "notChecked": not_checked}))
+}
+
+/// Whether a layer can change the colour under what is drawn above it: lines and points hide too
+/// little to count, unless points are drawn together as a heat map or bins.
+fn covers(l: &Layer) -> bool {
+    l.is_raster() || l.graphics || l.geometry_type() == GeometryType::Polygon || l.heat_map().is_some() || l.bins_points()
 }
 
 /// A layer to judge, or why it can't be: `None` when it draws nothing.
@@ -526,7 +539,8 @@ fn apart(job: &Job, one: Rgba, two: Rgba) -> (Value, ColorVision, f64) {
 
 /// Whether two classes differ in something other than their colour.
 fn told_apart(kind: GeometryType, a: &Class, b: &Class) -> bool {
-    let times = |a: f32, b: f32, most: f32| a.max(b) >= a.min(b) * most;
+    // One of no width or size isn't seen, so it doesn't differ in it.
+    let times = |a: f32, b: f32, most: f32| a.min(b) > 0.0 && a.max(b) >= a.min(b) * most;
     match kind {
         GeometryType::Polygon => a.patterned || b.patterned,
         GeometryType::Polyline => times(a.width, b.width, OTHER_WIDTH),
