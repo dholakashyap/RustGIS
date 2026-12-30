@@ -77,14 +77,14 @@ pub(super) fn commands() -> Vec<C> {
             .effects(crate::policy::Effects::NONE)
             .view()
             .params(
-                r#"{"layers"?: name|id|[names or ids] (none: every layer), "replace"?: bool (also suggest for layers that have a range; false)} → {layers: [{"layer", "layerId", "min": scale (its range now: out beyond) | null, "max": scale (in beyond) | null, "status": "suggested" | "kept" (it has a range) | "always" (readable at every scale of the map) | "unknown" (it can't be measured), "suggested": scale to draw it from (as "min" in map.setScaleRanges) | null, "reason": text, "features": how many it has | null, "measured": how many the suggestion was worked out from}]}, in the layers' order; it changes nothing: apply the ones you want with map.setScaleRanges. The scale comes from the size of a typical feature and how many share a screen where they are densest, not from the layer's name or symbols. A layer read in place is measured from the features read for the view"#,
+                r#"{"layers"?: name|id|[names or ids] (none: every layer), "replace"?: bool (also suggest for layers that have a range; false)} → {layers: [{"layer", "layerId", "min": scale (its range now: out beyond) | null, "max": scale (in beyond) | null, "status": "suggested" | "kept" (it has a range) | "always" (no scale of the map is too small for it: it can be read there, or has too few features to crowd the window) | "unknown" (it can't be measured), "suggested": scale to draw it from (as "min" in map.setScaleRanges) | null, "reason": text, "features": how many it has | null, "measured": how many the suggestion was worked out from}]}, in the layers' order; it changes nothing: apply the ones you want with map.setScaleRanges. The scale comes from the size of a typical feature and how many share a screen where they are densest, not from the layer's name or symbols. A layer read in place is measured from the features read for the view"#,
             ),
         C::new("map.setScaleRanges", "Set Visibility Ranges", "Style › Visibility Range", set)
             .inputs(set_inputs)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .params(
-                r#"{"ranges": [{"layer": name|id, "min"?: scale (out beyond) | null (no limit), "max"?: scale (in beyond) | null}] (1 to 10000 layers, each once; a bound left out stays as it is)} → {changed: layers whose range is another now}; all in one undo step, and none when one of them can't be set"#,
+                r#"{"ranges": [{"layer": name|id, "min"?: scale (out beyond) | null (no limit), "max"?: scale (in beyond) | null}] (1 to 10000 layers, each once; a bound left out stays as it is, where layer.scaleRange clears it)} → {changed: layers whose range is another now}; all in one undo step, and none when one of them can't be set"#,
             ),
     ]
 }
@@ -237,11 +237,23 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
     if let Some((kept, of)) = found.thinned {
         notes.push_str(&format!("; its crowding was measured from {kept} of {of} places"));
     }
-    if found.left_out > 0.0 {
-        let percent = (found.left_out * 100.0).max(1.0);
+    let cells = thousands(MOST_CELLS as f64);
+    if found.places_out > 0 {
         notes.push_str(&format!(
-            "; {percent:.0}% of it was not counted, as it is spread over more than {} cells",
-            thousands(MOST_CELLS as f64)
+            "; {} of {} places were not counted, as they are in more than {cells} cells",
+            found.places_out, found.places
+        ));
+    }
+    if found.length_out > 0.0 {
+        let (out, all) = (metres(found.length_out), metres(found.length));
+        notes.push_str(&format!("; {out} of {all} of line was not counted, as it runs through more than {cells} cells"));
+    }
+    if found.coarse > 0 {
+        notes.push_str(&format!(
+            "; {} of {} line segments were counted in {} pieces longer than a cell",
+            found.coarse,
+            found.segments,
+            thousands(MOST_PIECES)
         ));
     }
     if found.one_place && total > CROWD {
@@ -249,6 +261,11 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
         return Ok(Verdict { measured, ..Verdict::without("unknown", reason) });
     }
     let (status, scale) = match found.limit(total) {
+        // Lines of no length, say, at more than one place.
+        None if total > CROWD => {
+            reason.push_str("its features have no length or size to measure");
+            ("unknown", None)
+        }
         Some(limit) if limit.scale < whole => {
             let scale = LADDER.iter().rev().find(|s| **s <= limit.scale).copied();
             reason.push_str(&limit.reason);
@@ -312,8 +329,17 @@ struct Measured {
     one_place: bool,
     /// How many places the crowding was measured from, of how many, when not from all of them.
     thinned: Option<(usize, usize)>,
-    /// The part (0 to 1) of the layer past [`MOST_CELLS`], which was not counted.
-    left_out: f64,
+    /// How many places were counted by cell, and how many of them were not, as they lie in cells past
+    /// [`MOST_CELLS`].
+    places: usize,
+    places_out: usize,
+    /// The same for the lines: metres of them.
+    length: f64,
+    length_out: f64,
+    /// How many straight segments the lines have, and how many are counted in [`MOST_PIECES`] pieces
+    /// that are longer than a cell: all of their length, but in only some of the cells they cross.
+    segments: usize,
+    coarse: usize,
 }
 
 impl Measured {
@@ -559,7 +585,8 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
     let share = sample.step as f64;
     let mut cells = Cells::new(side);
     on_plane.iter().try_for_each(|p| cells.add(*p, 1.0))?;
-    found.left_out = cells.left_out();
+    // Each weighs 1.
+    (found.places, found.places_out) = (on_plane.len(), cells.over as usize);
     found.density = cells.typical() * share * every as f64;
     if lines > 0 {
         let mut cells = Cells::new(side);
@@ -571,12 +598,14 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
                 let length = across.hypot(b.y - a.y) * DEGREE_M * unit;
                 if length.is_finite() {
                     let [from, to] = plane.segment(*a, *b);
-                    cells.add_segment(from, to, length)?;
+                    found.segments += 1;
+                    found.length += length;
+                    found.coarse += usize::from(cells.add_segment(from, to, length)?);
                 }
             }
             Ok(())
         })?;
-        found.left_out = found.left_out.max(cells.left_out());
+        found.length_out = cells.over;
         found.line_density = cells.typical() * share;
     }
     Ok(Ok(found))
@@ -629,21 +658,16 @@ impl Cells {
         Ok(())
     }
 
-    /// The part of the layer, 0 to 1, that no cell holds.
-    fn left_out(&self) -> f64 {
-        let all = self.held.values().sum::<f64>() + self.over;
-        if all > 0.0 { self.over / all } else { 0.0 }
-    }
-
     /// Adds a straight segment in pieces, each at its middle: no longer than a cell, or in
-    /// [`MOST_PIECES`] longer ones. All of its length is counted either way.
-    fn add_segment(&mut self, a: (f64, f64), b: (f64, f64), length: f64) -> Result<(), String> {
-        let n = (length / self.side).ceil().clamp(1.0, MOST_PIECES);
+    /// [`MOST_PIECES`] longer ones, and then it returns true. All of its length is counted either way.
+    fn add_segment(&mut self, a: (f64, f64), b: (f64, f64), length: f64) -> Result<bool, String> {
+        let cells = (length / self.side).ceil();
+        let n = cells.clamp(1.0, MOST_PIECES);
         for i in 0..n as usize {
             let t = (i as f64 + 0.5) / n;
             self.add((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), length / n)?;
         }
-        Ok(())
+        Ok(cells > MOST_PIECES)
     }
 
     /// How much there is to a square metre in the cell where the middle of it lies, going from the

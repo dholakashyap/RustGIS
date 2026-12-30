@@ -213,11 +213,49 @@ fn what_was_not_counted_is_said() {
     assert_eq!(row["suggested"], 5_000.0, "{row}");
     assert!(row["reason"].as_str().unwrap().ends_with("; its crowding was measured from 11250 of 22500 places"), "{row}");
     let street = |(x, y): (f64, f64)| Geometry::Line(vec![vec![at(x, y), at(x + 120.0, y)]]);
-    let long = (0..5).map(|i| Geometry::Line(vec![vec![at(0.0, i as f64 * 9_000.0), at(500_000.0, i as f64 * 9_000.0)]]));
+    let long = (0..5).map(|i| Geometry::Line(vec![vec![at(0.0, i as f64 * 9_000.0), at(1_000_000.0, i as f64 * 9_000.0)]]));
     s.map_mut().add_dataset(layer("spread", GeometryType::Polyline, grid(100, 120.0).map(street).chain(long)));
     let row = one(&mut s, "spread");
-    assert!(row["reason"].as_str().unwrap().ends_with("% of it was not counted, as it is spread over more than 2,000 cells"), "{row}");
+    // None of the places is left out here, only a part of the lines.
+    let reason = row["reason"].as_str().unwrap();
+    assert!(!reason.contains("places"), "{row}");
+    assert!(reason.ends_with("; 5 of 10005 line segments were counted in 1,000 pieces longer than a cell"), "{row}");
+    let (_, length) = reason.split_once("; ").unwrap();
+    let (out, rest) = length.split_once(" km of 6200 km of line was not counted, as it runs through more than 2,000 cells").unwrap();
+    // The five make 5,000 cells, and the streets fill some of the 2,000.
+    assert!((3_000.0..3_600.0).contains(&out.parse::<f64>().unwrap()), "{row}");
+    assert!(rest.starts_with("; 5 of "), "{row}");
     assert!(!one(&mut s, "buildings")["reason"].as_str().unwrap().contains(';'));
+}
+
+#[test]
+fn places_in_too_many_cells_are_counted_apart_from_lines() {
+    let mut s = country();
+    // A town, and a row of places far apart on each of its four sides, each in a cell of its own.
+    let town = grid(135, 25.0);
+    let far = (1..=390).flat_map(|i| {
+        let d = i as f64 * 2_000.0;
+        [(-d, 1_700.0), (3_400.0 + d, 1_700.0), (1_700.0, -d), (1_700.0, 3_400.0 + d)]
+    });
+    s.map_mut().add_dataset(layer("spread", GeometryType::Point, town.chain(far).map(|(x, y)| Geometry::Point(at(x, y)))));
+    let row = one(&mut s, "spread");
+    let reason = row["reason"].as_str().unwrap();
+    let (_, note) = reason.split_once("; ").unwrap();
+    let out = note.strip_suffix(" of 19785 places were not counted, as they are in more than 2,000 cells").unwrap();
+    assert!((1..400).contains(&out.parse::<usize>().unwrap()), "{row}");
+}
+
+#[test]
+fn features_without_a_size_have_no_suggestion() {
+    let mut s = country();
+    let dot = |i: usize| {
+        let c = at((i % 2) as f64 * 1_000.0, 0.0);
+        Geometry::Line(vec![vec![c, c]])
+    };
+    s.map_mut().add_dataset(layer("dots", GeometryType::Polyline, (0..400).map(dot)));
+    let row = one(&mut s, "dots");
+    assert_eq!(row["status"], "unknown", "{row}");
+    assert_eq!(row["reason"], "its features have no length or size to measure");
 }
 
 #[test]
