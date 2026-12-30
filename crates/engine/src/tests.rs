@@ -165,6 +165,7 @@ mod merged_features;
 mod point_clusters;
 #[path = "tests/point_displacement.rs"]
 mod point_displacement;
+mod roads;
 
 #[path = "tests/georeference_save.rs"]
 mod georeference_save;

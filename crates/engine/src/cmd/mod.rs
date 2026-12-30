@@ -66,6 +66,7 @@ pub mod reads;
 pub mod relief_presets;
 pub mod repair;
 pub mod report;
+pub mod roads;
 pub mod s3;
 pub mod search;
 pub mod select;
@@ -125,6 +126,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(sources::commands());
     v.extend(connections::commands());
     v.extend(layer::commands());
+    v.push(roads::command());
     v.extend(join::commands());
     v.extend(diagram::commands());
     v.extend(group::commands());
