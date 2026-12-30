@@ -41,8 +41,9 @@ const MOST_LINE_COVER: f64 = 0.2;
 const MOST_POINT_COVER: f64 = 0.25;
 const POINT_PX: f64 = 6.0;
 
-/// The most features measured in a layer. One with more is measured by every nth of them.
-const MOST_MEASURED: usize = 200_000;
+/// The most features measured in a layer. One with more is measured by every nth of them. Fewer in
+/// the tests, which would be slow with more.
+const MOST_MEASURED: usize = if cfg!(test) { 50_000 } else { 200_000 };
 
 /// The most places kept to measure the crowding from, for features of many points: past it, they are
 /// every other place, then every fourth ([`Places`]). Even, and fewer in the tests, which would be
@@ -120,11 +121,10 @@ impl Job {
         let mut all = Extent::EMPTY;
         for l in &self.layers {
             progress::check().map_err(|e| e.to_string())?;
-            // One not found yet is a look at every row, which Cancel stops too.
-            let e = match (&l.raster, &l.source) {
-                (None, None) => l.dataset.lonlat_extent_checked().map_err(|e| e.to_string())?,
-                _ => l.extent(),
-            };
+            // One not found yet is a look at every row, which Cancel stops too. An image and most
+            // sources know theirs.
+            let known = l.is_raster() || l.source.as_ref().and_then(|s| s.info()).is_some_and(|i| !i.extent.is_empty());
+            let e = if known { l.extent() } else { l.dataset.lonlat_extent_checked().map_err(|e| e.to_string())? };
             if !e.is_empty() {
                 all = all.union(&e);
             }
@@ -263,7 +263,11 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
             }
         }
         _ => {
-            reason.push_str("there are too few features to crowd the window with the whole map in it");
+            reason.push_str(if total <= CROWD {
+                "there are too few features to crowd the window with the whole map in it"
+            } else {
+                "its features can be told apart with the whole map in the window"
+            });
             ("always", None)
         }
     };

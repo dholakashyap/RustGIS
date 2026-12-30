@@ -110,6 +110,30 @@ fn dense_points_and_streets_stop_before_sparse_ones() {
 }
 
 #[test]
+fn a_layer_measured_from_every_nth_feature_gets_the_same_range_and_says_so() {
+    let mut s = country();
+    let points = |n: usize| grid(n, 25.0).map(|(x, y)| Geometry::Point(at(x, y)));
+    s.map_mut().add_dataset(layer("all", GeometryType::Point, points(100)));
+    s.map_mut().add_dataset(layer("nth", GeometryType::Point, points(250)));
+    let (all, nth) = (one(&mut s, "all"), one(&mut s, "nth"));
+    assert_eq!((&all["suggested"], &nth["suggested"]), (&json!(5_000.0), &json!(5_000.0)), "{nth}");
+    assert_eq!((&nth["features"], &nth["measured"]), (&json!(62_500), &json!(31_250)));
+    assert!(nth["reason"].as_str().unwrap().contains("; measured from 31250 of its 62500 features"), "{nth}");
+    assert!(!all["reason"].as_str().unwrap().contains("measured from"), "{all}");
+}
+
+#[test]
+fn many_large_features_are_not_called_few() {
+    let mut s = country();
+    let provinces = grid(20, 100_000.0).map(|(x, y)| square(x, y, 100_000.0));
+    s.map_mut().add_dataset(layer("provinces", GeometryType::Polygon, provinces));
+    let row = one(&mut s, "provinces");
+    assert_eq!(row["status"], "always", "{row}");
+    assert_eq!(row["reason"], "its features can be told apart with the whole map in the window");
+    assert!(one(&mut s, "outline")["reason"].as_str().unwrap().starts_with("there are too few features"));
+}
+
+#[test]
 fn streets_in_one_feature_are_as_dense_as_one_each() {
     let mut s = country();
     let blocks: Vec<Vec<Coord>> =
