@@ -67,6 +67,7 @@ pub mod relief_presets;
 pub mod repair;
 pub mod report;
 pub mod s3;
+mod scale_ranges;
 pub mod search;
 pub mod select;
 pub mod service;
@@ -153,6 +154,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(imagery::commands());
     v.extend(deeplearning::commands());
     v.extend(view::commands());
+    v.extend(scale_ranges::commands());
     v.extend(workspace::commands());
     v.extend(gp::commands());
     v.extend(history::commands());

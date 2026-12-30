@@ -279,6 +279,31 @@ range), and **Full Extent** zooms to them. A layer with [subtypes](editing.md#da
 by them. **Style › Styles** saves symbology as styles to reuse on other layers and in other
 projects.
 
+**Visibility ranges of many layers** are worked out and set by two commands, for scripts and
+agents (no button yet):
+
+- `map.suggestScaleRanges` says from which scale each layer (`layers`: one or a list; none for all
+  of them) can be read, and why, without changing the project. It measures the features: how far
+  across a typical polygon is, and how many features, or how much line, share a screen where the
+  layer is densest. A layer's name and symbols play no part. Polygons should be at least 2 pixels
+  across, lines cover at most 20% of the screen and points at most 25%; the scale suggested is the
+  nearest one below that of 1, 2.5 and 5 times a power of ten, from 1:1,000 to 1:100,000,000. Each
+  row has a `status`: `suggested`; `kept`, for a layer that has a range (`replace`: true suggests
+  one for it too); `always`, for one that can be read with the whole map in the window, an image, or
+  points drawn as a heat map, bins or clusters; or `unknown`, for an empty layer, a table and one
+  without coordinates on the globe. Of a layer with more than 200,000 features every second (or
+  third, and so on) is measured. A layer read in place is measured from the features read for the
+  view. The row's `reason` says so in both cases. In the app the work is on a thread of its own,
+  with progress and **Cancel**.
+- `map.setScaleRanges` sets the ranges of many layers in one Undo step: `min` is **Out Beyond**,
+  `max` is **In Beyond**, `null` takes a limit off, and one left out stays as it is. When one of
+  them can't be set, none is.
+
+Example: `map.suggestScaleRanges={}` answers, say, `{"layers": [{"layer": "Buildings", "layerId": 7,
+"min": null, "max": null, "status": "suggested", "suggested": 10000.0, "reason": "past 1:23,200 a
+typical one is 13 m across, which is under 2 pixels", "features": 20000, "measured": 20000}]}`, and
+`map.setScaleRanges={"ranges": [{"layer": "Buildings", "min": 10000}]}` applies it.
+
 For polygons, **No Fill** in the Symbology pane or **Style › Drawing** draws only the outlines.
 It keeps each symbol's outline colour and width, including in Unique Values and Graduated Colors,
 without changing the classes. Change the outline with **Outline color** and **Outline width** in

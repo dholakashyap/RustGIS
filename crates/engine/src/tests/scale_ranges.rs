@@ -1,0 +1,218 @@
+//! `map.suggestScaleRanges` and `map.setScaleRanges`: the scale each layer is drawn from, worked out
+//! from its features, and many ranges set at once (#6287).
+
+use super::*;
+use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+use rustgis_geom::Coord;
+
+/// Metres in a degree of latitude.
+const DEGREE: f64 = 111_195.0;
+
+fn at(x: f64, y: f64) -> Coord {
+    Coord::new(x / DEGREE, y / DEGREE)
+}
+
+fn square(x: f64, y: f64, side: f64) -> Geometry {
+    Geometry::Polygon(vec![vec![vec![at(x, y), at(x + side, y), at(x + side, y + side), at(x, y + side), at(x, y)]]])
+}
+
+fn layer(name: &str, kind: GeometryType, shapes: impl IntoIterator<Item = Geometry>) -> Dataset {
+    let mut ds = Dataset::new(name, kind, vec![Field::new("n", FieldType::Integer)]);
+    for (i, g) in shapes.into_iter().enumerate() {
+        ds.push(Some(g), vec![Cell::Int(i as i64)]);
+    }
+    ds
+}
+
+/// `n` by `n` places `step` metres apart.
+fn grid(n: usize, step: f64) -> impl Iterator<Item = (f64, f64)> {
+    (0..n * n).map(move |i| ((i % n) as f64 * step, (i / n) as f64 * step))
+}
+
+/// A town of 20,000 small buildings (13 m, 40 m apart) in a country 2,000 km across.
+fn country() -> Session {
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_dataset(layer("outline", GeometryType::Polygon, [square(-1_000_000.0, -1_000_000.0, 2_000_000.0)]));
+    s.map_mut().add_dataset(layer("buildings", GeometryType::Polygon, grid(142, 40.0).take(20_000).map(|(x, y)| square(x, y, 13.0))));
+    s
+}
+
+fn suggest(s: &mut Session, p: Value) -> Vec<Value> {
+    s.run("map.suggestScaleRanges", &p).unwrap()["layers"].as_array().unwrap().clone()
+}
+
+fn one(s: &mut Session, name: &str) -> Value {
+    suggest(s, json!({"layers": name})).remove(0)
+}
+
+#[test]
+fn small_buildings_get_a_range_and_the_outline_none() {
+    let mut s = country();
+    let rows = suggest(&mut s, json!({}));
+    let of = |name: &str| rows.iter().find(|r| r["layer"] == name).unwrap();
+    let buildings = of("buildings");
+    // 13 m is two pixels of 0.28 mm at 1:23,214.
+    assert_eq!((&buildings["status"], &buildings["suggested"]), (&json!("suggested"), &json!(10_000.0)), "{buildings}");
+    assert_eq!(buildings["reason"], "past 1:23,200 a typical one is 13 m across, which is under 2 pixels");
+    assert_eq!((&buildings["features"], &buildings["measured"]), (&json!(20_000), &json!(20_000)));
+    let outline = of("outline");
+    assert_eq!((&outline["status"], &outline["suggested"]), (&json!("always"), &json!(null)), "{outline}");
+}
+
+#[test]
+fn the_same_town_alone_needs_no_range() {
+    // With nothing larger on the map, the whole town is in the window at about 1:25,000.
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_dataset(layer("sheds", GeometryType::Polygon, grid(30, 40.0).map(|(x, y)| square(x, y, 13.0))));
+    assert_eq!(one(&mut s, "sheds")["status"], "always");
+}
+
+#[test]
+fn a_range_set_by_hand_is_kept_until_it_is_asked_to_be_replaced() {
+    let mut s = country();
+    s.run("layer.scaleRange", &json!({"layer": "buildings", "min": 5000})).unwrap();
+    let kept = one(&mut s, "buildings");
+    assert_eq!((&kept["status"], &kept["suggested"], &kept["min"]), (&json!("kept"), &json!(null), &json!(5000.0)));
+    let again = suggest(&mut s, json!({"layers": ["buildings"], "replace": true})).remove(0);
+    assert_eq!((&again["status"], &again["suggested"]), (&json!("suggested"), &json!(10_000.0)));
+    // A layer drawn only from further out would never be drawn with it.
+    s.run("layer.scaleRange", &json!({"layer": "buildings", "max": 50_000})).unwrap();
+    let never = suggest(&mut s, json!({"layers": ["buildings"], "replace": true})).remove(0);
+    assert_eq!((&never["status"], &never["suggested"]), (&json!("unknown"), &json!(null)));
+    assert!(never["reason"].as_str().unwrap().contains("in beyond"), "{never}");
+}
+
+#[test]
+fn dense_points_and_streets_stop_before_sparse_ones() {
+    let mut s = country();
+    let points = |step: f64| grid(100, step).map(|(x, y)| Geometry::Point(at(x, y)));
+    // Each street is a feature from one crossing to the next.
+    let blocks = |step: f64| {
+        grid(100, step)
+            .flat_map(move |(x, y)| [vec![at(x, y), at(x + step, y)], vec![at(x, y), at(x, y + step)]].map(|l| Geometry::Line(vec![l])))
+    };
+    for (name, kind, shapes) in [
+        ("addresses", GeometryType::Point, points(25.0).collect::<Vec<_>>()),
+        ("wells", GeometryType::Point, points(5_000.0).collect()),
+        ("streets", GeometryType::Polyline, blocks(120.0).collect()),
+        ("highways", GeometryType::Polyline, blocks(1_000.0).collect()),
+    ] {
+        s.map_mut().add_dataset(layer(name, kind, shapes));
+    }
+    let scale = |s: &mut Session, name: &str| one(s, name)["suggested"].as_f64().unwrap_or(f64::INFINITY);
+    let (addresses, wells) = (scale(&mut s, "addresses"), scale(&mut s, "wells"));
+    let (local, main) = (scale(&mut s, "streets"), scale(&mut s, "highways"));
+    assert_eq!((addresses, local, main), (5_000.0, 25_000.0, 250_000.0));
+    assert!(wells >= 1_000_000.0, "{wells}");
+}
+
+#[test]
+fn a_feature_of_many_points_is_as_dense_as_its_points() {
+    let mut s = country();
+    let trees: Vec<Coord> = grid(100, 25.0).map(|(x, y)| at(x, y)).collect();
+    s.map_mut().add_dataset(layer("apart", GeometryType::Point, trees.iter().map(|p| Geometry::Point(*p))));
+    s.map_mut().add_dataset(layer("together", GeometryType::Point, [Geometry::MultiPoint(trees)]));
+    let (apart, together) = (one(&mut s, "apart"), one(&mut s, "together"));
+    assert_eq!((&apart["suggested"], &together["suggested"]), (&json!(5_000.0), &json!(5_000.0)), "{together}");
+    assert_eq!((&together["features"], &together["measured"]), (&json!(1), &json!(1)));
+}
+
+#[test]
+fn a_few_far_away_features_do_not_thin_the_crowd() {
+    let mut s = country();
+    let far = (0..20).map(|i| (500_000.0 + i as f64 * 9_000.0, 700_000.0));
+    let places = grid(100, 25.0).chain(far).map(|(x, y)| Geometry::Point(at(x, y)));
+    s.map_mut().add_dataset(layer("spread", GeometryType::Point, places));
+    assert_eq!(one(&mut s, "spread")["suggested"], 5_000.0);
+}
+
+#[test]
+fn only_the_features_drawn_are_measured() {
+    let mut s = country();
+    s.run("layer.definitionQuery", &json!({"layer": "buildings", "where": "n < 200"})).unwrap();
+    let few = one(&mut s, "buildings");
+    // Two hundred buildings aren't a crowd at any scale.
+    assert_eq!((&few["measured"], &few["status"]), (&json!(200), &json!("always")), "{few}");
+}
+
+#[test]
+fn a_layer_with_nothing_to_measure_says_why() {
+    let mut s = country();
+    s.map_mut().add_dataset(layer("empty", GeometryType::Point, []));
+    let empty = one(&mut s, "empty");
+    assert_eq!((&empty["status"], &empty["reason"]), (&json!("unknown"), &json!("it has no features")));
+    let mut ds = Dataset::new("no shapes", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    ds.push(None, vec![Cell::Int(1)]);
+    s.map_mut().add_dataset(ds);
+    s.map_mut().add_dataset(Dataset::new("table", GeometryType::None, vec![Field::new("n", FieldType::Integer)]));
+    let table = one(&mut s, "table");
+    assert_eq!((&table["status"], &table["reason"]), (&json!("unknown"), &json!("it is a table: it has nothing to draw")));
+    let bare = one(&mut s, "no shapes");
+    assert_eq!((&bare["status"], &bare["reason"]), (&json!("unknown"), &json!("none of its features that are drawn has a shape")));
+}
+
+#[test]
+fn a_projected_layer_is_measured_in_metres_on_the_ground() {
+    let mut s = country();
+    // UTM zone 31, whose middle is at 3° east.
+    let mut ds = layer(
+        "utm",
+        GeometryType::Polygon,
+        grid(142, 40.0).take(20_000).map(|(x, y)| {
+            let c = |dx: f64, dy: f64| Coord::new(500_000.0 + x + dx, y + dy);
+            Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(13.0, 0.0), c(13.0, 13.0), c(0.0, 13.0), c(0.0, 0.0)]]])
+        }),
+    );
+    ds.held_in = rustgis_data::raster::Crs::from_epsg(32631).unwrap();
+    s.map_mut().add_dataset(ds);
+    let utm = one(&mut s, "utm");
+    assert_eq!(utm["suggested"], json!(10_000.0), "{utm}");
+    assert!(utm["reason"].as_str().unwrap().contains("13 m across"), "{utm}");
+}
+
+#[test]
+fn a_suggestion_changes_nothing() {
+    let mut s = country();
+    let before = (serde_json::to_string(&s.project).unwrap(), s.dirty(), s.undo_depth());
+    let notices = s.notice_mark();
+    suggest(&mut s, json!({"replace": true}));
+    assert_eq!((serde_json::to_string(&s.project).unwrap(), s.dirty(), s.undo_depth()), before);
+    assert!(s.notices_since(notices).is_empty(), "{:?}", s.notices_since(notices));
+}
+
+#[test]
+fn many_ranges_are_one_undo_step() {
+    let mut s = country();
+    s.run("layer.scaleRange", &json!({"layer": "outline", "max": 100})).unwrap();
+    let ranges = |s: &Session| ["outline", "buildings"].map(|n| s.map().layer_by_name(n).map(|l| (l.min_scale, l.max_scale)).unwrap());
+    let (before, depth) = (ranges(&s), s.undo_depth());
+    let set = json!({"ranges": [{"layer": "outline", "min": 5e6}, {"layer": "buildings", "min": 10000, "max": 500}]});
+    assert_eq!(s.run("map.setScaleRanges", &set).unwrap(), json!({"changed": 2}));
+    // A bound left out stays as it was.
+    assert_eq!(ranges(&s), [(Some(5e6), Some(100.0)), (Some(10_000.0), Some(500.0))]);
+    assert_eq!(s.undo_depth(), depth + 1);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(ranges(&s), before);
+    // null takes a bound off.
+    s.run("map.setScaleRanges", &json!({"ranges": [{"layer": "outline", "max": null}]})).unwrap();
+    assert_eq!(ranges(&s)[0], (None, None));
+}
+
+#[test]
+fn a_wrong_range_sets_none_of_them() {
+    let mut s = country();
+    let good = json!({"layer": "outline", "min": 5e6});
+    for (bad, why) in [
+        (json!({"layer": "buildings", "min": 0}), "greater than 0"),
+        (json!({"layer": "buildings", "min": "near"}), "greater than 0"),
+        (json!({"layer": "buildings", "min": 1000, "max": 5000}), "never be drawn"),
+        (json!({"layer": "nowhere", "min": 1000}), "no layer named 'nowhere'"),
+        (json!({"layer": "outline", "max": 10}), "more than once"),
+        (json!({"min": 1000}), "names its layer"),
+    ] {
+        let e = s.run("map.setScaleRanges", &json!({"ranges": [good, bad]})).unwrap_err();
+        assert!(e.contains(why), "{bad}: {e}");
+        assert!(s.map().layers.iter().all(|l| l.min_scale.is_none() && l.max_scale.is_none()), "{bad}");
+    }
+    assert!(s.run("map.setScaleRanges", &json!({"ranges": []})).is_err());
+}
