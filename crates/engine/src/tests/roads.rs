@@ -66,6 +66,11 @@ fn each_road_type_gets_its_class_and_an_unknown_one_is_named() {
     assert_eq!(labels(&s), expected.map(|(v, l)| (v.to_string(), l.to_string())));
     let said = s.notices_since(mark);
     assert!(said.iter().any(|n| n.text.contains("'raceway'")), "{said:?}");
+    // Nothing is said when it knows them all.
+    let mut known = roads("highway", &["residential", "path"]);
+    let mark = known.notice_mark();
+    known.run("layer.styleRoads", &json!({})).unwrap();
+    assert!(known.notices_since(mark).is_empty(), "{:?}", known.notices_since(mark));
     // The link shares its road's entry in the legend.
     let legend: Vec<String> = layer(&s).renderer.legend().into_iter().map(|e| e.label).collect();
     assert_eq!(legend.iter().filter(|l| *l == "Motorway").count(), 1, "{legend:?}");
@@ -94,6 +99,18 @@ fn a_road_is_drawn_over_a_lesser_one_and_every_casing_under_all_lines() {
         // The class's own colour and width draw the line, so they can be edited there.
         assert_eq!((st.last().unwrap().color, st.last().unwrap().width), (None, None), "{t}");
     }
+}
+
+#[test]
+fn the_style_is_offered_where_it_works() {
+    let mut s = roads("highway", &["path", "A", "B"]);
+    assert!(crate::cmd::roads::has_road_types(layer(&s)));
+    // Neither the menu nor the command counts what the definition query leaves out.
+    s.run("layer.definitionQuery", &json!({"layer": "roads", "where": "highway <> 'path'"})).unwrap();
+    assert!(!crate::cmd::roads::has_road_types(layer(&s)));
+    assert!(s.run("layer.styleRoads", &json!({})).is_err());
+    let none = roads("highway", &[]);
+    assert!(!crate::cmd::roads::has_road_types(layer(&none)));
 }
 
 #[test]

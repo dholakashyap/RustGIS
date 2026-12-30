@@ -145,13 +145,23 @@ fn class_of(value: &str) -> Option<usize> {
     ROADS.iter().position(|r| r.values.contains(&plain.as_str()))
 }
 
-/// Whether the first features of a layer have road types in one of the usual fields, or it has
-/// such a field and no features yet: the app asks each frame if it should offer the style.
+/// Whether the first features drawn of a layer have road types in one of the usual fields, or it
+/// has such a field and none of its features has been read yet: the app asks each frame if it
+/// should offer the style.
 pub fn has_road_types(l: &Layer) -> bool {
+    let features = &l.dataset.features;
+    let kept = l.query_rows(&l.dataset);
+    let drawn = |row: &usize| kept.as_ref().is_none_or(|k| k.get(*row).copied().unwrap_or(false));
+    let first: Vec<usize> = (0..features.len()).filter(drawn).take(100).collect();
     FIELDS.iter().filter_map(|name| l.dataset.field_index(name)).any(|field| {
-        let mut first = l.dataset.features.rows().take(100).peekable();
-        first.peek().is_none() || first.any(|row| row.get(field).is_some_and(|v| class_of(&v.to_string()).is_some()))
+        let road = |row: &usize| features.row(*row).is_some_and(|r| r.get(field).is_some_and(|v| class_of(&v.to_string()).is_some()));
+        unread(l) || first.iter().any(road)
     })
+}
+
+/// Whether nothing of a layer read in place is here yet: a field's name has to do then.
+fn unread(l: &Layer) -> bool {
+    l.is_streamed() && l.dataset.features.is_empty()
 }
 
 /// The values of a layer's field, as its features have them.
@@ -198,10 +208,12 @@ impl Values {
 }
 
 /// The field to class by and its values: the one named, or the first of [`FIELDS`] with a road type.
+///
+/// It reads the field on the thread that asks, as `layer.symbology` does for Unique Values: one
+/// short text of each feature, without its shape, and only the distinct ones are kept.
 fn field_values(l: &Layer, given: Option<&str>) -> Result<Values, String> {
     let rows = l.visible_rows();
-    // Nothing of a layer read in place may be here yet: the field's name has to do then.
-    let unread = l.is_streamed() && l.dataset.features.is_empty();
+    let unread = unread(l);
     if let Some(name) = given {
         let field = l.dataset.field_index(name).ok_or_else(|| format!("no field named '{name}'"))?;
         let values = Values::of(l, &rows, field);
