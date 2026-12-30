@@ -150,10 +150,14 @@ fn class_of(value: &str) -> Option<usize> {
 /// should offer the style.
 pub fn has_road_types(l: &Layer) -> bool {
     let features = &l.dataset.features;
+    let fields: Vec<usize> = FIELDS.iter().filter_map(|name| l.dataset.field_index(name)).collect();
+    if fields.is_empty() {
+        return false;
+    }
     let kept = l.query_rows(&l.dataset);
     let drawn = |row: &usize| kept.as_ref().is_none_or(|k| k.get(*row).copied().unwrap_or(false));
     let first: Vec<usize> = (0..features.len()).filter(drawn).take(100).collect();
-    FIELDS.iter().filter_map(|name| l.dataset.field_index(name)).any(|field| {
+    fields.into_iter().any(|field| {
         let road = |row: &usize| features.row(*row).is_some_and(|r| r.get(field).is_some_and(|v| class_of(&v.to_string()).is_some()));
         unread(l) || first.iter().any(road)
     })
@@ -213,11 +217,11 @@ impl Values {
 /// short text of each feature, without its shape, and only the distinct ones are kept.
 fn field_values(l: &Layer, given: Option<&str>) -> Result<Values, String> {
     let rows = l.visible_rows();
-    let unread = unread(l);
+    let nothing_read = unread(l);
     if let Some(name) = given {
         let field = l.dataset.field_index(name).ok_or_else(|| format!("no field named '{name}'"))?;
         let values = Values::of(l, &rows, field);
-        if values.any() || unread {
+        if values.any() || nothing_read {
             return Ok(values);
         }
         return Err(format!("no feature of {} has a road type such as motorway or residential in '{}'", l.name, values.field));
@@ -225,7 +229,7 @@ fn field_values(l: &Layer, given: Option<&str>) -> Result<Values, String> {
     for name in FIELDS {
         let Some(field) = l.dataset.field_index(name) else { continue };
         let values = Values::of(l, &rows, field);
-        if values.any() || unread {
+        if values.any() || nothing_read {
             return Ok(values);
         }
     }
