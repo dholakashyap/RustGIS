@@ -242,6 +242,8 @@ fn a_place_is_not_compared_with_the_basemap_where_an_area_may_not_have_been_read
     assert_eq!(pairs(&found, "contrast"), [pair("out", "-")], "{found}");
     let reason = found["notChecked"][0]["reason"].as_str().unwrap();
     assert!(reason.starts_with("1 of the 2 features looked up"), "{found}");
+    let parks = check(&mut s, json!({"layers": "parks"}));
+    assert_eq!(parks["notChecked"][0]["checks"], json!(["area"]), "{parks}");
 }
 
 #[test]

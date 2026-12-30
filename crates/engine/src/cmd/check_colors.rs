@@ -198,6 +198,30 @@ struct Problem {
     row: Value,
 }
 
+/// The problems found: all are counted, and no more are kept than are listed, with some to spare.
+struct Found {
+    kept: Vec<Problem>,
+    count: usize,
+    limit: usize,
+}
+
+impl Found {
+    fn push(&mut self, p: Problem) {
+        self.count += 1;
+        self.kept.push(p);
+        if self.kept.len() >= self.limit.saturating_mul(2) {
+            self.cut();
+        }
+    }
+
+    /// Classes that touch come first, then the worst of each check.
+    fn cut(&mut self) {
+        let first = |p: &Problem| (["alike", "contrast", "area"].iter().position(|c| *c == p.check), !p.touching);
+        self.kept.sort_by(|a, b| first(a).cmp(&first(b)).then(a.share.total_cmp(&b.share)));
+        self.kept.truncate(self.limit);
+    }
+}
+
 fn answer(job: &Job) -> CmdResult {
     let scale = job.map.scale();
     let mut not_checked: Vec<Value> = Vec::new();
@@ -231,7 +255,9 @@ fn answer(job: &Job) -> CmdResult {
                 match judged(&job.map, l, scale)? {
                     Ok(j) => {
                         if l.is_streamed() {
-                            skip(&mut not_checked, l, &[], "it is read in place: only the features read for the view were checked");
+                            let check = if j.kind == GeometryType::Polygon { "area" } else { "contrast" };
+                            let checks: &[&str] = if matches!(l.renderer, Renderer::Unique { .. }) { &["alike", check] } else { &[check] };
+                            skip(&mut not_checked, l, checks, "it is read in place: only the features read for the view were checked");
                         }
                         items.push(Item::Judged(Box::new(j)));
                     }
@@ -246,7 +272,7 @@ fn answer(job: &Job) -> CmdResult {
         }
     }
     let paper = job.map.palette().1.with_alpha(255);
-    let mut problems: Vec<Problem> = Vec::new();
+    let mut problems = Found { kept: Vec::new(), count: 0, limit: job.limit };
     for (at, item) in items.iter().enumerate() {
         progress::step(1).map_err(|e| e.to_string())?;
         let Item::Judged(j) = item else { continue };
@@ -259,7 +285,11 @@ fn answer(job: &Job) -> CmdResult {
         let check = if j.kind == GeometryType::Polygon { "area" } else { "contrast" };
         let (looked, unknown) = contrast(job, j, &items, at, paper, &mut problems)?;
         if looked == 0 && j.classes.iter().any(|c| !c.marks.is_empty()) {
-            skip(&mut not_checked, j.layer, &[check], "none of its features looked up has a place on the globe");
+            let why = match j.to_lonlat {
+                Some(_) => "none of its features looked up has a place on the globe",
+                None => "its coordinates can't be converted to longitude and latitude",
+            };
+            skip(&mut not_checked, j.layer, &[check], why);
         }
         if unknown > 0 {
             let reason = format!(
@@ -268,12 +298,9 @@ fn answer(job: &Job) -> CmdResult {
             skip(&mut not_checked, j.layer, &[check], &reason);
         }
     }
-    problems.sort_by(|a, b| {
-        let first = |p: &Problem| (["alike", "contrast", "area"].iter().position(|c| *c == p.check), !p.touching);
-        first(a).cmp(&first(b)).then(a.share.total_cmp(&b.share))
-    });
-    let count = problems.len();
-    let rows: Vec<Value> = problems.into_iter().take(job.limit).map(|p| p.row).collect();
+    problems.cut();
+    let count = problems.count;
+    let rows: Vec<Value> = problems.kept.into_iter().map(|p| p.row).collect();
     Ok(json!({"truncated": rows.len() < count, "problems": rows, "problemCount": count, "notChecked": not_checked}))
 }
 
@@ -441,7 +468,7 @@ fn tenth(v: f64) -> f64 {
 
 /// The classes of a Unique Values layer that look alike. It gives why they weren't compared, or
 /// only roughly.
-fn alike(job: &Job, j: &Judged, below: &[Item], paper: Rgba, out: &mut Vec<Problem>) -> Result<Option<&'static str>, String> {
+fn alike(job: &Job, j: &Judged, below: &[Item], paper: Rgba, out: &mut Found) -> Result<Option<&'static str>, String> {
     if !matches!(j.layer.renderer, Renderer::Unique { .. }) {
         return Ok(None);
     }
@@ -464,14 +491,14 @@ fn alike(job: &Job, j: &Judged, below: &[Item], paper: Rgba, out: &mut Vec<Probl
                 continue;
             }
             let (one, two) = (over(one, paper), over(two, paper));
-            let (all, vision, value) = by_vision(&job.vision, |v| v.simulate(one).distance(v.simulate(two)));
-            if value < ALIKE {
-                pairs.push((a, b, one, two, all, vision, value));
+            if apart(job, one, two).2 < ALIKE {
+                pairs.push((a, b, one, two));
             }
         }
     }
     let touching = if j.kind == GeometryType::Polygon { touching(j, pairs.iter().map(|p| (p.0, p.1)).collect())? } else { HashSet::new() };
-    for (a, b, one, two, all, vision, value) in pairs {
+    for (a, b, one, two) in pairs {
+        let (all, vision, value) = apart(job, one, two);
         let (Some(first), Some(second)) = (j.classes.get(a), j.classes.get(b)) else { continue };
         let touch = touching.contains(&(a, b));
         let mut row = json!({
@@ -490,6 +517,11 @@ fn alike(job: &Job, j: &Judged, below: &[Item], paper: Rgba, out: &mut Vec<Probl
         out.push(Problem { check: "alike", touching: touch, share: value / ALIKE, row });
     }
     Ok(roughly)
+}
+
+/// How far apart two colours are in each colour vision asked for, and in the worst of them.
+fn apart(job: &Job, one: Rgba, two: Rgba) -> (Value, ColorVision, f64) {
+    by_vision(&job.vision, |v| v.simulate(one).distance(v.simulate(two)))
 }
 
 /// Whether two classes differ in something other than their colour.
@@ -594,7 +626,7 @@ fn off(c: Coord, p: Coord, q: Coord) -> f64 {
 
 /// The classes of a layer that don't stand out from what is under them. Gives how many features
 /// were looked up, and how many of those lie on colours that aren't known.
-fn contrast(job: &Job, j: &Judged, items: &[Item], at: usize, paper: Rgba, out: &mut Vec<Problem>) -> Result<(usize, usize), String> {
+fn contrast(job: &Job, j: &Judged, items: &[Item], at: usize, paper: Rgba, out: &mut Found) -> Result<(usize, usize), String> {
     let (mut looked, mut unknown) = (0, 0);
     let check = if j.kind == GeometryType::Polygon { "area" } else { "contrast" };
     let Some(to) = &j.to_lonlat else { return Ok((0, 0)) };
