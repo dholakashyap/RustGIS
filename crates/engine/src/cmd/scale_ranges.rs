@@ -120,7 +120,11 @@ impl Job {
         let mut all = Extent::EMPTY;
         for l in &self.layers {
             progress::check().map_err(|e| e.to_string())?;
-            let e = l.extent();
+            // One not found yet is a look at every row, which Cancel stops too.
+            let e = match (&l.raster, &l.source) {
+                (None, None) => l.dataset.lonlat_extent_checked().map_err(|e| e.to_string())?,
+                _ => l.extent(),
+            };
             if !e.is_empty() {
                 all = all.union(&e);
             }
@@ -224,8 +228,25 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
     // Every limit is one scale past which the layer can't be read, so the last scale of the
     // ladder before it is the one to draw it from.
     let total = found.marks.max(if l.is_streamed() { stated(l, found.features) } else { 0.0 });
+    let mut notes = String::new();
+    if l.is_streamed() {
+        notes.push_str("; it is read in place, so only the features read for the view were measured");
+    } else if measured < found.features {
+        notes.push_str(&format!("; measured from {measured} of its {} features", found.features));
+    }
+    if let Some((kept, of)) = found.thinned {
+        notes.push_str(&format!("; its crowding was measured from {kept} of {of} places"));
+    }
+    if found.left_out > 0.0 {
+        let percent = (found.left_out * 100.0).max(1.0);
+        notes.push_str(&format!(
+            "; {percent:.0}% of it was not counted, as it is spread over more than {} cells",
+            thousands(MOST_CELLS as f64)
+        ));
+    }
     if found.one_place && total > CROWD {
-        return Ok(Verdict { measured, ..Verdict::without("unknown", "most of its features lie at one place: no scale tells them apart") });
+        let reason = format!("most of its features lie at one place: no scale tells them apart{notes}");
+        return Ok(Verdict { measured, ..Verdict::without("unknown", reason) });
     }
     let (status, scale) = match found.limit(total) {
         Some(limit) if limit.scale < whole => {
@@ -242,31 +263,22 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
             }
         }
         _ => {
-            reason.push_str("its features can be told apart with the whole map in the window");
+            reason.push_str("there are too few features to crowd the window with the whole map in it");
             ("always", None)
         }
     };
-    if l.is_streamed() {
-        reason.push_str("; it is read in place, so only the features read for the view were measured");
-    } else if measured < found.features {
-        reason.push_str(&format!("; measured from {measured} of its {} features", found.features));
-    }
-    if let Some((kept, of)) = found.thinned {
-        reason.push_str(&format!("; its crowding was measured from {kept} of {of} places"));
-    }
-    if found.left_out > 0.0 {
-        let percent = (found.left_out * 100.0).max(1.0);
-        reason.push_str(&format!(
-            "; {percent:.0}% of it was not counted, as it is spread over more than {} cells",
-            thousands(MOST_CELLS as f64)
-        ));
-    }
+    reason.push_str(&notes);
     Ok(Verdict { status, scale, reason, measured })
 }
 
-/// How many features a layer read in place draws in all: what its source says it has, less the part
-/// its definition query leaves out of the features read so far, `kept` of them.
+/// How many features a layer read in place draws in all: what its source says it has, less the
+/// part of the features read so far that has no shape, as `kept` of them have one. None are counted
+/// on with a definition query: the source may have applied it before it read them, and its own
+/// count is without it.
 fn stated(l: &Layer, kept: usize) -> f64 {
+    if l.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
+        return 0.0;
+    }
     let read = l.dataset.features.len().max(1);
     l.feature_count().unwrap_or(0) as f64 * kept as f64 / read as f64
 }
@@ -283,7 +295,7 @@ struct Measured {
     /// How many are drawn and have a shape, and how many of those were looked at.
     features: usize,
     measured: usize,
-    /// How many places they are drawn at: more than one for a feature of many points.
+    /// How many places they are drawn at: more than one for a feature of many points or lines.
     marks: f64,
     /// How far across a typical polygon is (metres).
     size: Option<f64>,
@@ -481,6 +493,13 @@ impl Sample<'_> {
     }
 }
 
+/// The middle of a box, and whether it is one on both sides of ±180°, as one wider than half the
+/// Earth is.
+fn middle(e: &Extent) -> (Coord, bool) {
+    let c = e.center();
+    if e.width() > 180.0 { (Coord::new(c.x + 180.0, c.y), true) } else { (c, false) }
+}
+
 /// Measures the features `drawn` keeps. The inner error says why the layer can't be measured.
 ///
 /// It is quick on one thread, as it looks at no more than [`MOST_MEASURED`] of them. It keeps a
@@ -498,11 +517,15 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
     let (mut points, mut lines) = (0usize, 0usize);
     sample.each(|g, e| {
         found.measured += 1;
-        // A box wider than half the Earth is one on both sides of ±180°.
-        let over = e.width() > 180.0;
-        let c = if over { Coord::new(e.center().x + 180.0, e.center().y) } else { e.center() };
+        let (c, over) = middle(&e);
         match g {
             Geometry::MultiPoint(many) => many.iter().try_for_each(|p| places.add(*p))?,
+            // Streets are as dense in one feature as in one each.
+            Geometry::Line(parts) if parts.len() > 1 => parts.iter().try_for_each(|part| {
+                let mut e = Extent::EMPTY;
+                part.iter().for_each(|c| e.expand(*c));
+                if e.is_empty() { Ok(()) } else { places.add(middle(&e).0) }
+            })?,
             _ => places.add(c)?,
         }
         match g {
@@ -678,12 +701,22 @@ impl<'a> Named<'a> {
     }
 }
 
-/// Binds the layers named, so that an approved step sets no other layer of the same name.
+/// Binds the layers named, so that an approved step sets no other layer of the same name. A name
+/// that isn't there yet may be one an earlier step makes.
 fn set_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let map = input.map();
     let named = Named::of(map);
-    let layers = given_ranges(p)?.iter().map(|r| named.ranged(r)).collect::<Result<Vec<_>, _>>()?;
-    Ok(super::Inputs::layers(layers.into_iter().map(|l| (map, l))))
+    let (mut layers, mut later) = (Vec::new(), Vec::new());
+    for r in given_ranges(p)? {
+        match (named.ranged(r), r.get("layer")) {
+            (Ok(l), _) => layers.push((map, l)),
+            (Err(_), Some(Value::String(name))) => later.push(name.clone()),
+            (Err(e), _) => return Err(e),
+        }
+    }
+    let mut inputs = super::Inputs::layers(layers);
+    inputs.future_layers = later;
+    Ok(inputs)
 }
 
 fn set(s: &mut Session, p: &Value) -> CmdResult {

@@ -110,6 +110,19 @@ fn dense_points_and_streets_stop_before_sparse_ones() {
 }
 
 #[test]
+fn streets_in_one_feature_are_as_dense_as_one_each() {
+    let mut s = country();
+    let blocks: Vec<Vec<Coord>> =
+        grid(100, 120.0).flat_map(|(x, y)| [vec![at(x, y), at(x + 120.0, y)], vec![at(x, y), at(x, y + 120.0)]]).collect();
+    s.map_mut().add_dataset(layer("apart", GeometryType::Polyline, blocks.iter().map(|b| Geometry::Line(vec![b.clone()]))));
+    s.map_mut().add_dataset(layer("few", GeometryType::Polyline, [Geometry::Line(blocks.iter().take(100).cloned().collect())]));
+    s.map_mut().add_dataset(layer("together", GeometryType::Polyline, [Geometry::Line(blocks)]));
+    let (apart, together) = (one(&mut s, "apart"), one(&mut s, "together"));
+    assert_eq!((&apart["suggested"], &together["suggested"]), (&json!(25_000.0), &json!(25_000.0)), "{together}");
+    assert_eq!(one(&mut s, "few")["status"], "always");
+}
+
+#[test]
 fn a_feature_of_many_points_is_as_dense_as_its_points() {
     let mut s = country();
     let trees: Vec<Coord> = grid(100, 25.0).map(|(x, y)| at(x, y)).collect();
@@ -227,6 +240,14 @@ fn features_all_at_one_place_have_no_readable_scale() {
     assert_eq!((&row["status"], &row["measured"]), (&json!("unknown"), &json!(1_000)), "{row}");
     assert_eq!(row["reason"], "most of its features lie at one place: no scale tells them apart");
     assert_eq!(one(&mut s, "few")["status"], "always");
+    // It is said here too when not all of its places were kept.
+    let many = Geometry::MultiPoint(vec![at(5.0, 5.0); 30_000]);
+    s.map_mut().add_dataset(layer("together", GeometryType::Point, [many]));
+    let reason = one(&mut s, "together")["reason"].as_str().unwrap().to_string();
+    assert!(
+        reason.contains("no scale tells them apart; its crowding was measured from ") && reason.contains(" of 30000 places"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -248,6 +269,34 @@ fn a_layer_read_in_place_counts_what_its_query_keeps() {
     s.run("layer.definitionQuery", &json!({"layer": "wells", "where": "n < 200"})).unwrap();
     let few = one(&mut s, "wells");
     assert_eq!((&few["status"], &few["measured"]), (&json!("always"), &json!(200)), "{few}");
+    // The same when its source applied the query, so that no other features were read.
+    let matches = layer("wells", GeometryType::Point, grid(100, 25.0).take(200).map(|(x, y)| Geometry::Point(at(x, y))));
+    s.map_mut().layer_mut(id).unwrap().dataset = matches;
+    let few = one(&mut s, "wells");
+    assert_eq!((&few["status"], &few["measured"]), (&json!("always"), &json!(200)), "{few}");
+}
+
+#[test]
+fn finding_the_extent_of_a_large_layer_stops_on_cancel() {
+    use rustgis_analysis::control::Control;
+    let mut s = country();
+    let mut looks = |name: &str, stop: u64| {
+        let mut ds = layer(name, GeometryType::Point, grid(200, 25.0).map(|(x, y)| Geometry::Point(Coord::new(500_000.0 + x, y))));
+        ds.held_in = rustgis_data::raster::Crs::from_epsg(32631).unwrap();
+        s.map_mut().add_dataset(ds);
+        let mut run = |stop: u64| {
+            let control = Control::cancelled_at_look(stop);
+            let _installed = rustgis_data::progress::install(Some(control.clone()));
+            (s.run("map.suggestScaleRanges", &json!({"layers": name})), control.looked())
+        };
+        (run(stop), run(u64::MAX))
+    };
+    // A projected layer's extent is kept once it is found, so the second run looks less often.
+    let ((first, cold), (_, warm)) = looks("trees", u64::MAX);
+    first.unwrap();
+    assert!(cold >= warm + 50, "{cold} and {warm}");
+    let ((stopped, _), _) = looks("poles", 30);
+    assert!(stopped.unwrap_err().contains("cancelled"));
 }
 
 #[test]
@@ -301,6 +350,11 @@ fn the_layers_given_ranges_are_the_commands_inputs() {
     let p = json!({"ranges": [{"layer": "buildings", "min": 10_000}]});
     let inputs = spec.inputs.unwrap()(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
     assert_eq!(inputs.layers, [id("buildings")]);
+    // One that an earlier step of a script makes isn't there yet.
+    let bound = |p: Value| spec.inputs.unwrap()(&crate::cmd::InputSource::input_context(&s), &p);
+    let inputs = bound(json!({"ranges": [{"layer": "outline"}, {"layer": "Later", "min": 5_000}]})).unwrap();
+    assert_eq!((inputs.layers, inputs.future_layers), (vec![id("outline")], vec!["Later".to_string()]));
+    assert!(bound(json!({"ranges": [{"layer": 999, "min": 5_000}]})).is_err());
 }
 
 #[test]
