@@ -5857,7 +5857,20 @@ fn merged_but_apart(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t:
 
 /// Roads by Type (`layer.styleRoads`), for a line layer that has road types.
 fn roads_by_type(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
-    if !rustgis_engine::cmd::roads::has_road_types(l) {
+    // Kept while the layer has the same rows, fields and query: it may be a look at many rows.
+    let key = egui::Id::unique(("roads_by_type", l.id));
+    let rows = l.dataset.features.allocation_key();
+    let of = (l.definition_query.clone(), rustgis_engine::cmd::roads::road_fields(l));
+    let kept = ui.data(|d| d.get_temp::<(std::sync::Weak<rustgis_engine::data::Table>, (Option<String>, Vec<usize>), bool)>(key));
+    let offered = match kept {
+        Some((r, o, offered)) if r.ptr_eq(&rows) && o == of => offered,
+        _ => {
+            let offered = rustgis_engine::cmd::roads::has_road_types(l);
+            ui.data_mut(|d| d.insert_temp(key, (rows, of, offered)));
+            offered
+        }
+    };
+    if !offered {
         return;
     }
     ui.menu_button(tl!("Roads by Type"), |ui| {

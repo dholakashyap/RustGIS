@@ -109,8 +109,43 @@ fn the_style_is_offered_where_it_works() {
     s.run("layer.definitionQuery", &json!({"layer": "roads", "where": "highway <> 'path'"})).unwrap();
     assert!(!crate::cmd::roads::has_road_types(layer(&s)));
     assert!(s.run("layer.styleRoads", &json!({})).is_err());
+    // A road type counts wherever it is.
+    let mut late = vec!["raceway"; 150];
+    late.push("primary");
+    assert!(crate::cmd::roads::has_road_types(layer(&roads("highway", &late))));
     let none = roads("highway", &[]);
     assert!(!crate::cmd::roads::has_road_types(layer(&none)));
+}
+
+#[test]
+fn a_layer_read_in_place_says_what_was_not_looked_at() {
+    // Read in place, with the first `read` of its features here.
+    let said = |values: &[&str], read: usize| {
+        let mut s = roads("class", values);
+        let mut ds = layer(&s).dataset.clone();
+        let path = std::env::temp_dir().join(format!("rustgis-6288-{}-{read}.shp", std::process::id()));
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        let handle = rustgis_data::source::open_path(&path, None).unwrap();
+        let id = s.map_mut().add_streamed("streets", rustgis_map::source::SourceLayer::from_path(path.to_str().unwrap(), None, handle));
+        for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+            std::fs::remove_file(path.with_extension(ext)).ok();
+        }
+        if read < values.len() {
+            ds = roads("class", &values[..read]).map().layer_by_name("roads").unwrap().dataset.clone();
+        }
+        s.map_mut().layer_mut(id).unwrap().dataset = ds;
+        let mark = s.notice_mark();
+        s.run("layer.styleRoads", &json!({"layer": id})).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    let nothing = said(&["A", "B"], 0);
+    assert!(
+        nothing.len() == 1 && nothing[0].contains("none of its features has been read yet") && nothing[0].contains("'class'"),
+        "{nothing:?}"
+    );
+    let some = said(&["primary", "raceway"], 2);
+    assert!(some.len() == 1 && some[0].contains("1 road type(s) it doesn't know among the features read for the view"), "{some:?}");
+    assert_eq!(said(&["primary", "path"], 2), [""; 0]);
 }
 
 #[test]

@@ -21,6 +21,10 @@ const FIELDS: [&str; 3] = ["highway", "class", "fclass"];
 /// The most values it doesn't know that the answer names.
 const MOST_NAMED: usize = 50;
 
+/// The most features looked at for a road type before the style is offered. Of a layer with more,
+/// every nth is.
+const MOST_LOOKED_AT: usize = 100_000;
+
 /// How much wider a casing is than the line on it, in points.
 const CASING: f32 = 1.6;
 
@@ -84,7 +88,8 @@ const PALETTES: [Palette; 3] = [
         casing: [0x6B, 0x6E, 0x73],
         other: [0xC4, 0x5F, 0xA0],
     },
-    // Roads as context under a thematic layer: greys that get lighter with the class.
+    // Roads as context under a thematic layer: greys that get lighter with the class. The last four
+    // share one, darker than a service road's, as thin and dashed lines look paler.
     Palette {
         name: "quiet",
         roads: [
@@ -135,7 +140,7 @@ pub(super) fn command() -> C {
         .effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?: name|id (a line layer), "field"?: text (the field of road types, with OpenStreetMap's values such as motorway and residential; none: highway (OpenStreetMap), class (Overture Maps) or fclass (Geofabrik), the first that has some), "palette"?: "classic" (default) | "quiet" (greys, for roads that are only context) | "night" (for a dark basemap)} → {field, palette, classes: [{"label", "values": [text]}] (the most important first: drawn on top), other: [text] (values it doesn't know, at most 50 named: drawn as <all other values>), otherCount: how many of them there are}; it makes Unique Values classes with strokes of their own, which can be edited like any others"#,
+            r#"{"layer"?: name|id (a line layer), "field"?: text (the field of road types, with OpenStreetMap's values such as motorway and residential; none: highway (OpenStreetMap), class (Overture Maps) or fclass (Geofabrik), the first that has some), "palette"?: "classic" (default) | "quiet" (greys, for roads that are only context) | "night" (for a dark basemap)} → {field, palette, classes: [{"label", "values": [text]}] (the most important first: drawn on top), other: [text] (values it doesn't know, at most 50 named: drawn as <all other values>), otherCount: how many of them there are, in the features read for the view when it is read in place}; it makes Unique Values classes with strokes of their own, which can be edited like any others"#,
         )
 }
 
@@ -145,22 +150,31 @@ fn class_of(value: &str) -> Option<usize> {
     ROADS.iter().position(|r| r.values.contains(&plain.as_str()))
 }
 
-/// Whether the first features drawn of a layer have road types in one of the usual fields, or it
-/// has such a field and none of its features has been read yet: the app asks each frame if it
-/// should offer the style.
+/// The places of the usual fields of road types that a layer has.
+pub fn road_fields(l: &Layer) -> Vec<usize> {
+    FIELDS.iter().filter_map(|name| l.dataset.field_index(name)).collect()
+}
+
+/// Whether the features drawn of a layer have a road type in one of the usual fields, or it has such
+/// a field and none of its features has been read yet: whether the app should offer the style.
+///
+/// It stops at the first road type. Without one it looks at up to [`MOST_LOOKED_AT`] features, some
+/// milliseconds on the thread that asks, so the app keeps the answer while the layer is the same.
 pub fn has_road_types(l: &Layer) -> bool {
     let features = &l.dataset.features;
-    let fields: Vec<usize> = FIELDS.iter().filter_map(|name| l.dataset.field_index(name)).collect();
+    let fields = road_fields(l);
     if fields.is_empty() {
         return false;
     }
     let kept = l.query_rows(&l.dataset);
     let drawn = |row: &usize| kept.as_ref().is_none_or(|k| k.get(*row).copied().unwrap_or(false));
-    let first: Vec<usize> = (0..features.len()).filter(drawn).take(100).collect();
-    fields.into_iter().any(|field| {
-        let road = |row: &usize| features.row(*row).is_some_and(|r| r.get(field).is_some_and(|v| class_of(&v.to_string()).is_some()));
-        unread(l) || first.iter().any(road)
-    })
+    let count = kept.as_ref().map_or(features.len(), |k| k.iter().filter(|k| **k).count());
+    let step = count.div_ceil(MOST_LOOKED_AT).max(1);
+    let road = |row: usize| {
+        let Some(row) = features.row(row) else { return false };
+        fields.iter().any(|field| row.get(*field).is_some_and(|v| class_of(&v.to_string()).is_some()))
+    };
+    unread(l) || (0..features.len()).filter(drawn).step_by(step).any(road)
 }
 
 /// Whether nothing of a layer read in place is here yet: a field's name has to do then.
@@ -246,7 +260,7 @@ fn renderer(values: &Values, palette: &Palette, base: Symbol) -> Renderer {
     let mut classes = Vec::new();
     let (mut class_labels, mut class_strokes) = (BTreeMap::new(), BTreeMap::new());
     // The last class draws over all other values, and each one before it over the next.
-    let levels = (FIRST_FILL + 1..).take(ROADS.len()).collect::<Vec<_>>().into_iter().rev();
+    let levels = (FIRST_FILL + 1..=FIRST_FILL + ROADS.len() as u8).rev();
     for (((road, color), named), level) in ROADS.iter().zip(palette.roads).zip(&values.known).zip(levels) {
         let cap = if road.dash.is_some() { LineCap::Butt } else { LineCap::Round };
         // The line takes its colour and width from the class, so changing those there is enough.
@@ -292,7 +306,8 @@ fn style(s: &mut Session, p: &Value) -> CmdResult {
         return Err("this works on line layers".into());
     }
     let mut values = field_values(l, given)?;
-    if l.is_streamed() {
+    let (streamed, nothing_read) = (l.is_streamed(), unread(l));
+    if streamed {
         values.complete();
     }
     let base = l.renderer.shared_symbol(Symbol::default_for(GeometryType::Polyline, id), GeometryType::Polyline);
@@ -305,13 +320,24 @@ fn style(s: &mut Session, p: &Value) -> CmdResult {
     // Casings join under the lines, and a road crosses over a lesser one.
     l.stroke_levels = true;
     super::layer::notify_no_fill_dropped(s, dropped);
+    if nothing_read {
+        s.notify(
+            format!(
+                "{name}: none of its features has been read yet, so it isn't known whether '{}' has road types: zoom to it to see. A value that isn't one is drawn as {OTHER_VALUES}",
+                values.field
+            ),
+            false,
+        );
+    }
     let count = values.unknown.len();
     if count > 0 {
         let mut named = values.unknown.iter().take(5).map(|v| format!("'{v}'")).collect::<Vec<_>>().join(", ");
         if count > 5 {
             named.push_str(&format!(" and {} more", count - 5));
         }
-        s.notify(format!("{name}: {count} road type(s) it doesn't know are drawn as {OTHER_VALUES}: {named}"), false);
+        // Of a layer read in place, those elsewhere aren't counted.
+        let of = if streamed { " among the features read for the view" } else { "" };
+        s.notify(format!("{name}: {count} road type(s) it doesn't know{of} are drawn as {OTHER_VALUES}: {named}"), false);
     }
     values.unknown.truncate(MOST_NAMED);
     let classes: Vec<Value> =
