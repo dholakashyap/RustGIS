@@ -290,11 +290,12 @@ agents (no button yet):
   nearest one below that of 1, 2.5 and 5 times a power of ten, from 1:1,000 to 1:100,000,000. Each
   row has a `status`: `suggested`; `kept`, for a layer that has a range (`replace`: true suggests
   one for it too); `always`, for one that can be read with the whole map in the window, an image, or
-  points drawn as a heat map, bins or clusters; or `unknown`, for an empty layer, a table and one
-  without coordinates on the globe. Of a layer with more than 200,000 features every second (or
-  third, and so on) is measured. A layer read in place is measured from the features read for the
-  view. The row's `reason` says so in both cases. In the app the work is on a thread of its own,
-  with progress and **Cancel**.
+  points drawn as a heat map, bins or clusters; or `unknown`, for an empty layer, a table, one
+  without coordinates on the globe, one whose features mostly lie at one place, and one too dense
+  even for 1:1,000. Of a layer with more than 200,000 features every second (or third, and so on)
+  is measured, and so are the points of features with more than 2,000,000 of them in all. A layer
+  read in place is measured from the features read for the view. The row's `reason` says so in each
+  case. In the app the work is on a thread of its own, with progress and **Cancel**.
 - `map.setScaleRanges` sets the ranges of many layers in one Undo step: `min` is **Out Beyond**,
   `max` is **In Beyond**, `null` takes a limit off, and one left out stays as it is. When one of
   them can't be set, none is.

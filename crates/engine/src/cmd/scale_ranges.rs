@@ -11,11 +11,11 @@
 //! The work grows with the layers, so the app does it on a thread with progress and Cancel, as
 //! `labels.report` does; a script or the command line does it where the command runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rustgis_data::{Dataset, Geometry, GeometryType, progress};
 use rustgis_geom::{Coord, Extent, PIXEL_M};
-use rustgis_map::Layer;
+use rustgis_map::{Layer, Map};
 use serde_json::{Value, json};
 
 use super::label_report::named;
@@ -44,8 +44,10 @@ const POINT_PX: f64 = 6.0;
 /// The most features measured in a layer. One with more is measured by every nth of them.
 const MOST_MEASURED: usize = 200_000;
 
-/// The most places kept to measure the crowding from, for features of many points.
-const MOST_PLACES: usize = 2_000_000;
+/// The most places kept to measure the crowding from, for features of many points: past it, they are
+/// every other place, then every fourth ([`Places`]). Even, and fewer in the tests, which would be
+/// slow with more.
+const MOST_PLACES: usize = if cfg!(test) { 20_000 } else { 2_000_000 };
 
 /// Features to a cell of the grid the crowding is measured on, on average.
 const PER_CELL: f64 = 32.0;
@@ -54,10 +56,13 @@ const PER_CELL: f64 = 32.0;
 const MOST_PIECES: f64 = 1000.0;
 
 /// The most cells the crowding is measured in.
-const MOST_CELLS: usize = 1_000_000;
+const MOST_CELLS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
 
 /// The most ranges [`set`] takes.
 const MOST_RANGES: usize = 10_000;
+
+/// How many places or pieces are counted between two looks at Cancel: one feature can have millions.
+const LOOK_EVERY: usize = 4096;
 
 /// Metres in a degree of latitude.
 const DEGREE_M: f64 = 111_195.0;
@@ -71,23 +76,24 @@ pub(super) fn commands() -> Vec<C> {
             .effects(crate::policy::Effects::NONE)
             .view()
             .params(
-                r#"{"layers"?: name|id|[names or ids] (none: every layer), "replace"?: bool (also suggest for layers that have a range; false)} → {"layers": [{"layer", "layerId", "min": scale (its range now: out beyond) | null, "max": scale (in beyond) | null, "status": "suggested" | "kept" (it has a range) | "always" (readable at every scale of the map) | "unknown" (it can't be measured), "suggested": scale to draw it from (as "min" in map.setScaleRanges) | null, "reason": text, "features": how many it has | null, "measured": how many the suggestion was worked out from}]}, in the layers' order; it changes nothing: apply the ones you want with map.setScaleRanges. The scale comes from the size of a typical feature and how many share a screen where they are densest, not from the layer's name or symbols. A layer read in place is measured from the features read for the view"#,
+                r#"{"layers"?: name|id|[names or ids] (none: every layer), "replace"?: bool (also suggest for layers that have a range; false)} → {layers: [{"layer", "layerId", "min": scale (its range now: out beyond) | null, "max": scale (in beyond) | null, "status": "suggested" | "kept" (it has a range) | "always" (readable at every scale of the map) | "unknown" (it can't be measured), "suggested": scale to draw it from (as "min" in map.setScaleRanges) | null, "reason": text, "features": how many it has | null, "measured": how many the suggestion was worked out from}]}, in the layers' order; it changes nothing: apply the ones you want with map.setScaleRanges. The scale comes from the size of a typical feature and how many share a screen where they are densest, not from the layer's name or symbols. A layer read in place is measured from the features read for the view"#,
             ),
         C::new("map.setScaleRanges", "Set Visibility Ranges", "Style › Visibility Range", set)
+            .inputs(set_inputs)
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .params(
-                r#"{"ranges": [{"layer": name|id, "min"?: scale (out beyond) | null (no limit), "max"?: scale (in beyond) | null}] (1 to 10000 layers, each once; a bound left out stays as it is)} → {"changed": layers whose range is another now}; all in one undo step, and none when one of them can't be set"#,
+                r#"{"ranges": [{"layer": name|id, "min"?: scale (out beyond) | null (no limit), "max"?: scale (in beyond) | null}] (1 to 10000 layers, each once; a bound left out stays as it is)} → {changed: layers whose range is another now}; all in one undo step, and none when one of them can't be set"#,
             ),
     ]
 }
 
 /// What the answer is made from, taken where the command is asked.
 struct Job {
+    /// Every layer of the map, as the scale the whole of it is seen at counts, and the ones asked for.
     layers: Vec<Layer>,
+    ids: Option<HashSet<u32>>,
     replace: bool,
-    /// The scale the whole map is seen at in [`WINDOW`]: a layer readable there needs no range.
-    whole: f64,
     /// How long a metre of the Earth is on the map's planet.
     unit: f64,
 }
@@ -102,13 +108,24 @@ impl Job {
         let map = s.map();
         let ids = match p.get("layers") {
             None | Some(Value::Null) => None,
-            Some(given) => Some(named(map, given)?),
+            Some(given) => Some(named(map, given)?.into_iter().collect()),
         };
         let unit = map.body().length(1.0);
-        let extent = map.layers.iter().map(Layer::extent).filter(|e| !e.is_empty()).fold(Extent::EMPTY, |a, b| a.union(&b));
-        let copy = map.detached();
-        let layers = copy.layers.into_iter().filter(|l| ids.as_ref().is_none_or(|ids| ids.contains(&l.id))).collect();
-        Ok(Job { layers, replace, whole: whole_scale(&extent) * unit, unit })
+        Ok(Job { layers: map.detached().layers, ids, replace, unit })
+    }
+
+    /// The scale the whole map is seen at in [`WINDOW`]: a layer readable there needs no range. It may
+    /// read every feature, so it is worked out with the answer, not where the command is asked.
+    fn whole(&self) -> Result<f64, String> {
+        let mut all = Extent::EMPTY;
+        for l in &self.layers {
+            progress::check().map_err(|e| e.to_string())?;
+            let e = l.extent();
+            if !e.is_empty() {
+                all = all.union(&e);
+            }
+        }
+        Ok(whole_scale(&all) * self.unit)
     }
 }
 
@@ -139,9 +156,11 @@ fn suggest(s: &mut Session, p: &Value) -> CmdResult {
 
 fn answer(job: &Job) -> CmdResult {
     let mut rows = Vec::new();
-    progress::begin(job.layers.len());
-    for l in &job.layers {
-        let found = verdict(job, l)?;
+    let asked = |l: &&Layer| job.ids.as_ref().is_none_or(|ids| ids.contains(&l.id));
+    progress::begin(job.layers.iter().filter(asked).count());
+    let whole = job.whole()?;
+    for l in job.layers.iter().filter(asked) {
+        let found = verdict(job, whole, l)?;
         rows.push(json!({
             "layer": l.name,
             "layerId": l.id,
@@ -171,7 +190,7 @@ impl Verdict {
     }
 }
 
-fn verdict(job: &Job, l: &Layer) -> Result<Verdict, String> {
+fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
     if (l.min_scale.is_some() || l.max_scale.is_some()) && !job.replace {
         return Ok(Verdict::without("kept", "it has a range already"));
     }
@@ -184,7 +203,8 @@ fn verdict(job: &Job, l: &Layer) -> Result<Verdict, String> {
     if l.dataset.geometry_type == GeometryType::None && !l.is_streamed() {
         return Ok(Verdict::without("unknown", "it is a table: it has nothing to draw"));
     }
-    let found = match measure(&l.dataset, l.query_rows(&l.dataset).as_deref(), job.unit)? {
+    let drawn = l.query_rows_with_checked(&l.dataset, &rustgis_data::query::Env::default()).map_err(|e| e.to_string())?;
+    let found = match measure(&l.dataset, drawn.as_deref(), job.unit)? {
         Ok(found) => found,
         Err(why) => return Ok(Verdict::without("unknown", why)),
     };
@@ -203,17 +223,22 @@ fn verdict(job: &Job, l: &Layer) -> Result<Verdict, String> {
     let mut reason = String::new();
     // Every limit is one scale past which the layer can't be read, so the last scale of the
     // ladder before it is the one to draw it from.
-    let stated = if l.is_streamed() { l.feature_count().unwrap_or(0) } else { 0 };
-    let limit = found.limit(found.marks.max(stated as f64));
-    let (status, scale) = match limit {
-        Some(limit) if limit.scale < job.whole => {
-            let scale = LADDER.iter().rev().find(|s| **s <= limit.scale).copied().unwrap_or(LADDER[0]);
+    let total = found.marks.max(if l.is_streamed() { stated(l, found.features) } else { 0.0 });
+    if found.one_place && total > CROWD {
+        return Ok(Verdict { measured, ..Verdict::without("unknown", "most of its features lie at one place: no scale tells them apart") });
+    }
+    let (status, scale) = match found.limit(total) {
+        Some(limit) if limit.scale < whole => {
+            let scale = LADDER.iter().rev().find(|s| **s <= limit.scale).copied();
             reason.push_str(&limit.reason);
-            if l.max_scale.is_some_and(|max| max >= scale) {
-                reason.push_str(", but it is drawn only when zoomed out further than that (in beyond)");
+            if scale.is_none() {
+                reason.push_str(&format!(", and 1:{} is the closest scale suggested", thousands(LADDER[0])));
+                ("unknown", None)
+            } else if let Some(max) = l.max_scale.filter(|max| scale.is_some_and(|scale| *max >= scale)) {
+                reason.push_str(&format!(", but it isn't drawn when zoomed in past 1:{} (in beyond)", thousands(max)));
                 ("unknown", None)
             } else {
-                ("suggested", Some(scale))
+                ("suggested", scale)
             }
         }
         _ => {
@@ -226,7 +251,24 @@ fn verdict(job: &Job, l: &Layer) -> Result<Verdict, String> {
     } else if measured < found.features {
         reason.push_str(&format!("; measured from {measured} of its {} features", found.features));
     }
+    if let Some((kept, of)) = found.thinned {
+        reason.push_str(&format!("; its crowding was measured from {kept} of {of} places"));
+    }
+    if found.left_out > 0.0 {
+        let percent = (found.left_out * 100.0).max(1.0);
+        reason.push_str(&format!(
+            "; {percent:.0}% of it was not counted, as it is spread over more than {} cells",
+            thousands(MOST_CELLS as f64)
+        ));
+    }
     Ok(Verdict { status, scale, reason, measured })
+}
+
+/// How many features a layer read in place draws in all: what its source says it has, less the part
+/// its definition query leaves out of the features read so far, `kept` of them.
+fn stated(l: &Layer, kept: usize) -> f64 {
+    let read = l.dataset.features.len().max(1);
+    l.feature_count().unwrap_or(0) as f64 * kept as f64 / read as f64
 }
 
 /// A scale past which a layer can't be read, and why.
@@ -250,6 +292,12 @@ struct Measured {
     /// Metres of line to a square metre where a typical one lies.
     line_density: f64,
     points: bool,
+    /// Whether most of them lie at one place, so that they have no density.
+    one_place: bool,
+    /// How many places the crowding was measured from, of how many, when not from all of them.
+    thinned: Option<(usize, usize)>,
+    /// The part (0 to 1) of the layer past [`MOST_CELLS`], which was not counted.
+    left_out: f64,
 }
 
 impl Measured {
@@ -310,9 +358,76 @@ fn thousands(scale: f64) -> String {
     out
 }
 
-/// A place on a plane in metres that keeps areas, so features can be counted by the square metre.
-fn on_plane(c: Coord, unit: f64) -> (f64, f64) {
-    (c.x * DEGREE_M * unit * c.y.to_radians().cos(), c.y * DEGREE_M * unit)
+/// A plane in metres that keeps areas, so features can be counted by the square metre. It is cut on
+/// the far side of the Earth from the layer, so one on both sides of ±180° stays in one piece.
+struct Plane {
+    middle: f64,
+    unit: f64,
+}
+
+impl Plane {
+    /// The plane for `places` (longitude/latitude), around the middle of them.
+    fn around(places: &[Coord], unit: f64) -> Self {
+        let (east, north) = places.iter().fold((0.0, 0.0), |(e, n), c| {
+            let (sin, cos) = c.x.to_radians().sin_cos();
+            (e + sin, n + cos)
+        });
+        Plane { middle: f64::atan2(east, north).to_degrees(), unit }
+    }
+
+    fn at(&self, c: Coord) -> (f64, f64) {
+        self.place(short_way(c.x - self.middle), c.y)
+    }
+
+    /// The two ends of a straight segment, which goes the short way round.
+    fn segment(&self, a: Coord, b: Coord) -> [(f64, f64); 2] {
+        let from = short_way(a.x - self.middle);
+        [self.place(from, a.y), self.place(from + short_way(b.x - a.x), b.y)]
+    }
+
+    fn place(&self, east: f64, y: f64) -> (f64, f64) {
+        (east * DEGREE_M * self.unit * y.to_radians().cos(), y * DEGREE_M * self.unit)
+    }
+}
+
+/// A difference in longitude, taken the short way round: -180 to 180.
+fn short_way(degrees: f64) -> f64 {
+    (degrees + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Stops on Cancel, after `n` things were counted.
+fn look(n: usize) -> Result<(), String> {
+    if n.is_multiple_of(LOOK_EVERY) { progress::check().map_err(|e| e.to_string()) } else { Ok(()) }
+}
+
+/// The places features are drawn at (longitude/latitude), at most [`MOST_PLACES`] of them: every
+/// `every`th of all that were added, so what is kept is spread over the layer as all of it is.
+struct Places {
+    kept: Vec<Coord>,
+    every: usize,
+    all: usize,
+}
+
+impl Places {
+    fn add(&mut self, c: Coord) -> Result<(), String> {
+        if !(c.x.is_finite() && c.y.is_finite()) {
+            return Ok(());
+        }
+        look(self.all)?;
+        if self.all.is_multiple_of(self.every) {
+            if self.kept.len() == MOST_PLACES {
+                let mut nth = 0usize;
+                self.kept.retain(|_| {
+                    nth += 1;
+                    !nth.is_multiple_of(2)
+                });
+                self.every *= 2;
+            }
+            self.kept.push(c);
+        }
+        self.all += 1;
+        Ok(())
+    }
 }
 
 /// The rows measured of a layer: every `step`th of those `drawn` keeps that have a shape.
@@ -342,7 +457,7 @@ impl Sample<'_> {
 
     /// Gives each shape measured, in longitude/latitude, with its extent. One that has no place
     /// there is left out.
-    fn each(&self, mut take: impl FnMut(&Geometry, Extent)) -> Result<(), String> {
+    fn each(&self, mut take: impl FnMut(&Geometry, Extent) -> Result<(), String>) -> Result<(), String> {
         let mut nth = 0usize;
         for (row, f) in self.ds.features.rows().enumerate() {
             if row.is_multiple_of(256) {
@@ -359,7 +474,7 @@ impl Sample<'_> {
             let e = g.extent();
             let c = e.center();
             if !e.is_empty() && c.x.is_finite() && c.y.is_finite() {
-                take(&g, e);
+                take(&g, e)?;
             }
         }
         Ok(())
@@ -379,52 +494,62 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
     let mut found = Measured { features: sample.count()?, ..Default::default() };
     sample.step = found.features.div_ceil(MOST_MEASURED).max(1);
     let mut sizes: Vec<f64> = Vec::new();
-    let mut places: Vec<(f64, f64)> = Vec::new();
+    let mut places = Places { kept: Vec::new(), every: 1, all: 0 };
     let (mut points, mut lines) = (0usize, 0usize);
     sample.each(|g, e| {
-        let c = e.center();
         found.measured += 1;
-        if let Geometry::MultiPoint(many) = g {
-            points += 1;
-            let room = MOST_PLACES.saturating_sub(places.len()).max(1);
-            places.extend(many.iter().take(room).map(|p| on_plane(*p, unit)).filter(|(x, y)| x.is_finite() && y.is_finite()));
-            return;
+        // A box wider than half the Earth is one on both sides of ±180°.
+        let over = e.width() > 180.0;
+        let c = if over { Coord::new(e.center().x + 180.0, e.center().y) } else { e.center() };
+        match g {
+            Geometry::MultiPoint(many) => many.iter().try_for_each(|p| places.add(*p))?,
+            _ => places.add(c)?,
         }
-        places.push(on_plane(c, unit));
         match g {
             Geometry::Point(_) | Geometry::MultiPoint(_) => points += 1,
             Geometry::Line(_) => lines += 1,
             Geometry::Polygon(_) => {
-                let width = if e.width() > 180.0 { 360.0 - e.width() } else { e.width() };
+                let width = if over { 360.0 - e.width() } else { e.width() };
                 sizes.push((width * c.y.to_radians().cos()).max(e.height()) * DEGREE_M * unit);
             }
         }
+        Ok(())
     })?;
-    found.marks = places.len() as f64 * sample.step as f64;
+    found.marks = places.all as f64 * sample.step as f64;
+    found.thinned = (places.every > 1).then_some((places.kept.len(), places.all));
     found.points = points * 2 > found.measured;
     if !sizes.is_empty() {
         let middle = sizes.len() / 2;
         found.size = Some(*sizes.select_nth_unstable_by(middle, f64::total_cmp).1).filter(|s| *s > 0.0);
     }
-    let Some(side) = cell_side(&places) else { return Ok(Ok(found)) };
+    let plane = Plane::around(&places.kept, unit);
+    let every = places.every;
+    let on_plane: Vec<(f64, f64)> = places.kept.into_iter().map(|c| plane.at(c)).collect();
+    let Some(side) = cell_side(&on_plane) else {
+        found.one_place = true;
+        return Ok(Ok(found));
+    };
     let share = sample.step as f64;
     let mut cells = Cells::new(side);
-    places.iter().for_each(|p| cells.add(*p, 1.0));
-    found.density = cells.typical() * share;
+    on_plane.iter().try_for_each(|p| cells.add(*p, 1.0))?;
+    found.left_out = cells.left_out();
+    found.density = cells.typical() * share * every as f64;
     if lines > 0 {
         let mut cells = Cells::new(side);
         sample.each(|g, _| {
-            let Geometry::Line(parts) = g else { return };
+            let Geometry::Line(parts) = g else { return Ok(()) };
             for pair in parts.iter().flat_map(|p| p.windows(2)) {
                 let [a, b] = pair else { continue };
-                let across = (b.x - a.x) * ((a.y + b.y) / 2.0).to_radians().cos();
+                let across = short_way(b.x - a.x) * ((a.y + b.y) / 2.0).to_radians().cos();
                 let length = across.hypot(b.y - a.y) * DEGREE_M * unit;
-                // One across ±180° is the short way round, in no one place of the plane.
-                if length.is_finite() && (a.x - b.x).abs() < 180.0 {
-                    cells.add_segment(on_plane(*a, unit), on_plane(*b, unit), length);
+                if length.is_finite() {
+                    let [from, to] = plane.segment(*a, *b);
+                    cells.add_segment(from, to, length)?;
                 }
             }
+            Ok(())
         })?;
+        found.left_out = found.left_out.max(cells.left_out());
         found.line_density = cells.typical() * share;
     }
     Ok(Ok(found))
@@ -432,7 +557,7 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
 
 /// The side of the cells to count `places` in, so that one holds [`PER_CELL`] of them on average
 /// over the ground most of them are on: a few far away don't make the cells larger. `None` when
-/// they are all at one place.
+/// most of them are at one place.
 fn cell_side(places: &[(f64, f64)]) -> Option<f64> {
     let span = |of: fn(&(f64, f64)) -> f64| {
         let mut along: Vec<f64> = places.iter().map(of).collect();
@@ -453,29 +578,45 @@ fn cell_side(places: &[(f64, f64)]) -> Option<f64> {
 struct Cells {
     side: f64,
     held: HashMap<(i64, i64), f64>,
+    /// What lies in cells past [`MOST_CELLS`].
+    over: f64,
+    /// How many times something was added.
+    added: usize,
 }
 
 impl Cells {
     fn new(side: f64) -> Self {
-        Cells { side, held: HashMap::new() }
+        Cells { side, held: HashMap::new(), over: 0.0, added: 0 }
     }
 
-    fn add(&mut self, (x, y): (f64, f64), weight: f64) {
+    fn add(&mut self, (x, y): (f64, f64), weight: f64) -> Result<(), String> {
+        look(self.added)?;
+        self.added += 1;
         let at = ((x / self.side).floor() as i64, (y / self.side).floor() as i64);
-        // Past the limit only cells already known fill up: those the layer is thick in are found
-        // long before, and the ones left out are the thinnest.
+        // Past the limit only cells already known fill up.
         if self.held.len() < MOST_CELLS || self.held.contains_key(&at) {
             *self.held.entry(at).or_default() += weight;
+        } else {
+            self.over += weight;
         }
+        Ok(())
     }
 
-    /// Adds a straight segment in pieces no longer than a cell, each at its middle.
-    fn add_segment(&mut self, a: (f64, f64), b: (f64, f64), length: f64) {
+    /// The part of the layer, 0 to 1, that no cell holds.
+    fn left_out(&self) -> f64 {
+        let all = self.held.values().sum::<f64>() + self.over;
+        if all > 0.0 { self.over / all } else { 0.0 }
+    }
+
+    /// Adds a straight segment in pieces, each at its middle: no longer than a cell, or in
+    /// [`MOST_PIECES`] longer ones. All of its length is counted either way.
+    fn add_segment(&mut self, a: (f64, f64), b: (f64, f64), length: f64) -> Result<(), String> {
         let n = (length / self.side).ceil().clamp(1.0, MOST_PIECES);
         for i in 0..n as usize {
             let t = (i as f64 + 0.5) / n;
-            self.add((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), length / n);
+            self.add((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), length / n)?;
         }
+        Ok(())
     }
 
     /// How much there is to a square metre in the cell where the middle of it lies, going from the
@@ -493,15 +634,65 @@ impl Cells {
     }
 }
 
-fn set(s: &mut Session, p: &Value) -> CmdResult {
+/// The ranges [`set`] is given.
+fn given_ranges(p: &Value) -> Result<&Vec<Value>, String> {
     let ranges = p.get("ranges").and_then(Value::as_array).ok_or("ranges is a list of {\"layer\", \"min\"?, \"max\"?}")?;
     if ranges.is_empty() || ranges.len() > MOST_RANGES {
         return Err(format!("ranges names 1 to {MOST_RANGES} layers"));
     }
+    Ok(ranges)
+}
+
+/// The layers of a map by name and id, for looking up thousands of them. It finds the same layer as
+/// [`super::given_layer`], which reads the whole list for each.
+struct Named<'a> {
+    names: HashMap<String, &'a Layer>,
+    ids: HashMap<u32, &'a Layer>,
+}
+
+impl<'a> Named<'a> {
+    fn of(map: &'a Map) -> Self {
+        let mut found = Named { names: HashMap::new(), ids: HashMap::new() };
+        for l in &map.layers {
+            // Of layers that share a name, the first one has it.
+            found.names.entry(l.name.to_ascii_lowercase()).or_insert(l);
+            found.ids.entry(l.id).or_insert(l);
+        }
+        found
+    }
+
+    /// The layer a range is for.
+    fn ranged(&self, range: &Value) -> Result<&'a Layer, String> {
+        use rustgis_data::error::ErrorCode::LayerNotFound;
+        match range.get("layer") {
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .and_then(|id| self.ids.get(&id).copied())
+                .ok_or_else(|| LayerNotFound.message(format!("no layer with id {n}"))),
+            Some(Value::String(s)) => (self.names.get(&s.to_ascii_lowercase()).copied())
+                .or_else(|| s.parse::<u32>().ok().and_then(|id| self.ids.get(&id).copied()))
+                .ok_or_else(|| LayerNotFound.message(format!("no layer named '{s}'"))),
+            _ => Err("each range names its layer by name or id (\"layer\")".into()),
+        }
+    }
+}
+
+/// Binds the layers named, so that an approved step sets no other layer of the same name.
+fn set_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let map = input.map();
+    let named = Named::of(map);
+    let layers = given_ranges(p)?.iter().map(|r| named.ranged(r)).collect::<Result<Vec<_>, _>>()?;
+    Ok(super::Inputs::layers(layers.into_iter().map(|l| (map, l))))
+}
+
+fn set(s: &mut Session, p: &Value) -> CmdResult {
+    let ranges = given_ranges(p)?;
     // Every range is looked at before the first is set.
-    let mut wanted: Vec<(u32, Option<f64>, Option<f64>)> = Vec::new();
+    let mut wanted: HashMap<u32, (Option<f64>, Option<f64>)> = HashMap::new();
+    let named = Named::of(s.map());
     for r in ranges {
-        let l = super::given_layer(s.map(), r, "layer").ok_or("each range names its layer by name or id (\"layer\")")??;
+        let l = named.ranged(r)?;
         let bound = |key: &str, now: Option<f64>| match r.get(key) {
             None => Ok(now),
             Some(Value::Null) => Ok(None),
@@ -517,16 +708,15 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
         {
             return Err(format!("{}: it would never be drawn: in beyond (max, {max}) is further out than out beyond (min, {min})", l.name));
         }
-        if wanted.iter().any(|w| w.0 == l.id) {
+        if wanted.insert(l.id, (min, max)).is_some() {
             return Err(format!("{}: named more than once", l.name));
         }
-        wanted.push((l.id, min, max));
     }
     let mut changed = 0usize;
-    for (id, min, max) in wanted {
-        let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-        changed += usize::from((l.min_scale, l.max_scale) != (min, max));
-        (l.min_scale, l.max_scale) = (min, max);
+    for l in &mut s.map_mut().layers {
+        let Some(range) = wanted.get(&l.id) else { continue };
+        changed += usize::from((l.min_scale, l.max_scale) != *range);
+        (l.min_scale, l.max_scale) = *range;
     }
     Ok(json!({"changed": changed}))
 }

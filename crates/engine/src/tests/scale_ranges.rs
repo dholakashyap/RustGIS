@@ -79,7 +79,10 @@ fn a_range_set_by_hand_is_kept_until_it_is_asked_to_be_replaced() {
     s.run("layer.scaleRange", &json!({"layer": "buildings", "max": 50_000})).unwrap();
     let never = suggest(&mut s, json!({"layers": ["buildings"], "replace": true})).remove(0);
     assert_eq!((&never["status"], &never["suggested"]), (&json!("unknown"), &json!(null)));
-    assert!(never["reason"].as_str().unwrap().contains("in beyond"), "{never}");
+    assert!(never["reason"].as_str().unwrap().ends_with(", but it isn't drawn when zoomed in past 1:50,000 (in beyond)"), "{never}");
+    // Nor would one that ends where the range begins, but for that one scale.
+    s.run("layer.scaleRange", &json!({"layer": "buildings", "max": 10_000})).unwrap();
+    assert_eq!(suggest(&mut s, json!({"layers": ["buildings"], "replace": true}))[0]["status"], "unknown");
 }
 
 #[test]
@@ -149,6 +152,165 @@ fn a_layer_with_nothing_to_measure_says_why() {
     assert_eq!((&table["status"], &table["reason"]), (&json!("unknown"), &json!("it is a table: it has nothing to draw")));
     let bare = one(&mut s, "no shapes");
     assert_eq!((&bare["status"], &bare["reason"]), (&json!("unknown"), &json!("none of its features that are drawn has a shape")));
+}
+
+#[test]
+fn a_layer_too_dense_for_the_closest_scale_gets_none() {
+    let mut s = country();
+    s.map_mut().add_dataset(layer("tiles", GeometryType::Polygon, grid(20, 1.0).map(|(x, y)| square(x, y, 0.3))));
+    let row = one(&mut s, "tiles");
+    assert_eq!((&row["status"], &row["suggested"]), (&json!("unknown"), &Value::Null), "{row}");
+    assert_eq!(
+        row["reason"],
+        "past 1:536 a typical one is 0.3 m across, which is under 2 pixels, and 1:1,000 is the closest scale suggested"
+    );
+}
+
+#[test]
+fn what_was_not_counted_is_said() {
+    let mut s = country();
+    let points = grid(150, 25.0).map(|(x, y)| at(x, y)).collect();
+    s.map_mut().add_dataset(layer("many", GeometryType::Point, [Geometry::MultiPoint(points)]));
+    let row = one(&mut s, "many");
+    // They are spread over all of it, so it is as dense as it was.
+    assert_eq!(row["suggested"], 5_000.0, "{row}");
+    assert!(row["reason"].as_str().unwrap().ends_with("; its crowding was measured from 11250 of 22500 places"), "{row}");
+    let street = |(x, y): (f64, f64)| Geometry::Line(vec![vec![at(x, y), at(x + 120.0, y)]]);
+    let long = (0..5).map(|i| Geometry::Line(vec![vec![at(0.0, i as f64 * 9_000.0), at(500_000.0, i as f64 * 9_000.0)]]));
+    s.map_mut().add_dataset(layer("spread", GeometryType::Polyline, grid(100, 120.0).map(street).chain(long)));
+    let row = one(&mut s, "spread");
+    assert!(row["reason"].as_str().unwrap().ends_with("% of it was not counted, as it is spread over more than 2,000 cells"), "{row}");
+    assert!(!one(&mut s, "buildings")["reason"].as_str().unwrap().contains(';'));
+}
+
+#[test]
+fn the_end_of_a_feature_of_many_points_counts_too() {
+    let mut s = country();
+    // The first 20,000, as many as are kept, are far apart; the crowd comes after them.
+    let points: Vec<Coord> = grid(150, 5_000.0).take(20_000).chain(grid(200, 25.0)).map(|(x, y)| at(x, y)).collect();
+    s.map_mut().add_dataset(layer("apart", GeometryType::Point, points.iter().map(|p| Geometry::Point(*p))));
+    s.map_mut().add_dataset(layer("first", GeometryType::Point, points.iter().take(20_000).map(|p| Geometry::Point(*p))));
+    s.map_mut().add_dataset(layer("many", GeometryType::Point, [Geometry::MultiPoint(points)]));
+    let [apart, first, many] = ["apart", "first", "many"].map(|n| one(&mut s, n)["suggested"].as_f64().unwrap_or(f64::INFINITY));
+    assert_eq!(many, apart);
+    assert!(many < first / 10.0, "{many} {first}");
+}
+
+#[test]
+fn a_layer_on_both_sides_of_the_date_line_is_one_piece() {
+    let mut s = country();
+    let there = |x: f64, y: f64| {
+        let c = at(x - 1_250.0, y);
+        Coord::new(if c.x < 0.0 { c.x + 180.0 } else { c.x - 180.0 }, c.y)
+    };
+    let points = grid(100, 25.0).map(|(x, y)| Geometry::Point(there(x, y)));
+    s.map_mut().add_dataset(layer("addresses", GeometryType::Point, points));
+    let rows = (0..100).map(|i| Geometry::Line(vec![(0..100).map(|n| there(n as f64 * 25.0, i as f64 * 25.0)).collect()]));
+    let columns = (0..100).flat_map(|i| (0..100).map(move |n| (i, n)));
+    let columns = columns.map(|(i, n)| {
+        let (x, y) = (i as f64 * 25.0, n as f64 * 25.0);
+        Geometry::Line(vec![vec![there(x, y), there(x, y + 25.0)]])
+    });
+    s.map_mut().add_dataset(layer("lanes", GeometryType::Polyline, rows.chain(columns)));
+    let (addresses, lanes) = (one(&mut s, "addresses"), one(&mut s, "lanes"));
+    assert_eq!(addresses["suggested"], 5_000.0, "{addresses}");
+    assert_eq!(lanes["suggested"], 5_000.0, "{lanes}");
+}
+
+#[test]
+fn features_all_at_one_place_have_no_readable_scale() {
+    let mut s = country();
+    let stack = |n: usize| (0..n).map(|_| Geometry::Point(at(5.0, 5.0)));
+    s.map_mut().add_dataset(layer("stack", GeometryType::Point, stack(1_000)));
+    s.map_mut().add_dataset(layer("few", GeometryType::Point, stack(200)));
+    let row = one(&mut s, "stack");
+    assert_eq!((&row["status"], &row["measured"]), (&json!("unknown"), &json!(1_000)), "{row}");
+    assert_eq!(row["reason"], "most of its features lie at one place: no scale tells them apart");
+    assert_eq!(one(&mut s, "few")["status"], "always");
+}
+
+#[test]
+fn a_layer_read_in_place_counts_what_its_query_keeps() {
+    let mut s = country();
+    let ds = layer("wells", GeometryType::Point, grid(100, 25.0).map(|(x, y)| Geometry::Point(at(x, y))));
+    let path = std::env::temp_dir().join(format!("rustgis-6287-{}.shp", std::process::id()));
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let handle = rustgis_data::source::open_path(&path, None).unwrap();
+    s.map_mut().add_streamed("wells", rustgis_map::source::SourceLayer::from_path(path.to_str().unwrap(), None, handle));
+    for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+        std::fs::remove_file(path.with_extension(ext)).ok();
+    }
+    // As when all of it has been read for the view.
+    let id = s.map().layer_by_name("wells").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().dataset = ds;
+    let all = one(&mut s, "wells");
+    assert_eq!((&all["suggested"], &all["features"]), (&json!(5_000.0), &json!(10_000)), "{all}");
+    s.run("layer.definitionQuery", &json!({"layer": "wells", "where": "n < 200"})).unwrap();
+    let few = one(&mut s, "wells");
+    assert_eq!((&few["status"], &few["measured"]), (&json!("always"), &json!(200)), "{few}");
+}
+
+#[test]
+fn one_long_feature_stops_on_cancel() {
+    use rustgis_analysis::control::Control;
+    let mut s = country();
+    let place = |i: usize| at(i as f64 * 25.0, (i % 7) as f64);
+    // A few more lines beside it, as features at one place have no density to measure.
+    let line = |n: usize| [n, 2, 200, 400].map(|n| Geometry::Line(vec![(0..n).map(place).collect()]));
+    let points = |n: usize| [Geometry::MultiPoint((0..n).map(place).collect())];
+    s.map_mut().add_dataset(layer("path", GeometryType::Polyline, line(10)));
+    s.map_mut().add_dataset(layer("coast", GeometryType::Polyline, line(50_000)));
+    s.map_mut().add_dataset(layer("few", GeometryType::Point, points(10)));
+    s.map_mut().add_dataset(layer("trees", GeometryType::Point, points(50_000)));
+    let mut run = |name: &str, control: &std::sync::Arc<Control>| {
+        let _installed = rustgis_data::progress::install(Some(control.clone()));
+        s.run("map.suggestScaleRanges", &json!({"layers": name}))
+    };
+    for (short, long) in [("path", "coast"), ("few", "trees")] {
+        let (one, all) = (Control::cancelled_at_look(u64::MAX), Control::cancelled_at_look(u64::MAX));
+        run(short, &one).unwrap();
+        run(long, &all).unwrap();
+        assert!(all.looked() >= one.looked() + 10, "{long}: {} and {}", all.looked(), one.looked());
+        let e = run(long, &Control::cancelled_at_look(one.looked() + 5)).unwrap_err();
+        assert!(e.contains("cancelled"), "{long}: {e}");
+    }
+}
+
+#[test]
+fn a_range_finds_its_layer_as_other_commands_do() {
+    let mut s = country();
+    let second = s.map_mut().add_dataset(layer("spare", GeometryType::Point, []));
+    s.map_mut().layer_mut(second).unwrap().name = "Buildings".into();
+    let first = s.map().layer_by_name("buildings").unwrap().id;
+    for (by, id) in [(json!("BUILDINGS"), first), (json!(second), second), (json!(second.to_string()), second)] {
+        s.run("map.setScaleRanges", &json!({"ranges": [{"layer": by, "min": 7_000}]})).unwrap();
+        let ranged: Vec<u32> = s.map().layers.iter().filter(|l| l.min_scale == Some(7_000.0)).map(|l| l.id).collect();
+        assert_eq!(ranged, [id], "{by}");
+        s.run("edit.undo", &Value::Null).unwrap();
+    }
+    let e = s.run("map.setScaleRanges", &json!({"ranges": [{"layer": 9_999, "min": 1}]})).unwrap_err();
+    assert!(e.contains("no layer with id 9999"), "{e}");
+}
+
+/// What an approval binds: another layer that takes a name later isn't changed in its place.
+#[test]
+fn the_layers_given_ranges_are_the_commands_inputs() {
+    let s = country();
+    let id = |n: &str| (s.map().instance_id(), s.map().layer_by_name(n).unwrap().id);
+    let spec = crate::cmd::all().into_iter().find(|c| c.id == "map.setScaleRanges").unwrap();
+    let p = json!({"ranges": [{"layer": "buildings", "min": 10_000}]});
+    let inputs = spec.inputs.unwrap()(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
+    assert_eq!(inputs.layers, [id("buildings")]);
+}
+
+#[test]
+fn the_suggestion_runs_without_input() {
+    let specs = crate::cmd::all();
+    let of = |id: &str| specs.iter().find(|c| c.id == id).unwrap();
+    // The command search greys out one that needs input.
+    assert!(!of("map.suggestScaleRanges").needs_input());
+    assert!(of("map.setScaleRanges").needs_input());
+    assert_eq!(of("map.suggestScaleRanges").param_keys(), Some(vec!["layers", "replace"]));
 }
 
 #[test]
