@@ -109,6 +109,20 @@ fn classes_that_touch_come_first() {
 }
 
 #[test]
+fn areas_that_cross_touch() {
+    let mut s = paper();
+    let area = |w: f64, h: f64| {
+        let c = |x: f64, y: f64| Coord::new(x * w, y * h);
+        Geometry::Polygon(vec![vec![vec![c(-1.0, -1.0), c(1.0, -1.0), c(1.0, 1.0), c(-1.0, 1.0), c(-1.0, -1.0)]]])
+    };
+    // A cross: no corner of one is in the other, or on its edges.
+    classed(&mut s, "land", GeometryType::Polygon, &[("a", BLUE), ("b", BLUE)], vec![("a", area(5.0, 1.0)), ("b", area(1.0, 5.0))]);
+    let found = check(&mut s, json!({}));
+    assert_eq!(pairs(&found, "alike"), [pair("a", "b")], "{found}");
+    assert_eq!(found["problems"][0]["touching"], true, "{found}");
+}
+
+#[test]
 fn what_differs_in_more_than_colour_is_told_apart() {
     let mut s = paper();
     let line = |y: f64| Geometry::Line(vec![vec![Coord::new(0.0, y), Coord::new(1.0, y)]]);
@@ -192,6 +206,45 @@ fn colours_are_judged_as_see_through_as_they_are_drawn() {
 }
 
 #[test]
+fn a_see_through_layer_over_areas_is_said_to_be_compared_roughly() {
+    let mut s = paper();
+    let shapes = || vec![("a", square(0.0, 0.0, 1.0)), ("b", square(1.0, 0.0, 1.0))];
+    let mut reasons = |name: &str| {
+        classed(&mut s, name, GeometryType::Polygon, &[("a", RED), ("b", GREEN)], shapes());
+        s.run("layer.transparency", &json!({"layer": name, "value": 50})).unwrap();
+        let found = check(&mut s, json!({"layers": name}));
+        assert_eq!(pairs(&found, "alike"), [pair("a", "b")], "{found}");
+        found["notChecked"].as_array().unwrap().iter().map(|n| n["reason"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(reasons("on paper"), [""; 0]);
+    let said = reasons("on areas");
+    assert!(said.len() == 1 && said[0].starts_with("it is see-through: its classes were compared"), "{said:?}");
+}
+
+#[test]
+fn a_place_is_not_compared_with_the_basemap_where_an_area_may_not_have_been_read() {
+    let mut s = paper();
+    let mut parks = Dataset::new("parks", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+    for (n, x) in [(0, 0.0), (1, 4.0)] {
+        parks.push(Some(square(x, 0.0, 1.0)), vec![Cell::Int(n)]);
+    }
+    let path = std::env::temp_dir().join(format!("rustgis-6286-{}.shp", std::process::id()));
+    rustgis_data::io::write_path(&parks, &path).unwrap();
+    let handle = rustgis_data::source::open_path(&path, None).unwrap();
+    s.map_mut().add_streamed("parks", rustgis_map::source::SourceLayer::from_path(path.to_str().unwrap(), None, handle));
+    for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+        std::fs::remove_file(path.with_extension(ext)).ok();
+    }
+    let line = |x: f64| Geometry::Line(vec![vec![Coord::new(x, 0.5), Coord::new(x + 0.2, 0.5), Coord::new(x + 0.4, 0.5)]]);
+    // One lies in the park that was not read, the other outside all of them.
+    classed(&mut s, "paths", GeometryType::Polyline, &[("in", WHITE), ("out", WHITE)], vec![("in", line(4.2)), ("out", line(9.0))]);
+    let found = check(&mut s, json!({"layers": "paths"}));
+    assert_eq!(pairs(&found, "contrast"), [pair("out", "-")], "{found}");
+    let reason = found["notChecked"][0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("1 of the 2 features looked up"), "{found}");
+}
+
+#[test]
 fn what_cannot_be_judged_is_named() {
     let mut s = paper();
     let shapes = vec![("a", square(0.0, 0.0, 1.0)), ("b", square(1.0, 0.0, 1.0))];
@@ -208,7 +261,10 @@ fn what_cannot_be_judged_is_named() {
         reasons,
         [
             ("plots", "it is coloured by an expression"),
-            ("sites", "1 of the 1 features looked up lie on an image, tiles or a layer whose colours are not known"),
+            (
+                "sites",
+                "1 of the 1 features looked up lie on an image, tiles, or a layer that is read in place or whose colours are not known"
+            ),
         ]
     );
     // One asked for that isn't drawn is named too, not passed in silence.

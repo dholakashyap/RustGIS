@@ -3857,6 +3857,12 @@ mod tests {
         let said = app.session.notices_since(mark);
         assert!(said.iter().any(|n| n.text.starts_with("Check Map Colors: ")), "{said:?}");
         assert_eq!(app.session.undo_depth(), undo);
+        // One layer named for two checks is one layer; tiles have no id.
+        let named = json!([{"layer": "Land", "layerId": 1}, {"layer": "Land", "layerId": 1}, {"layer": "Tiles", "layerId": null}]);
+        let mark = app.session.notice_mark();
+        crate::color_check_said(&mut app, Landed::Ran(Ok(json!({"problemCount": 3, "notChecked": named}))));
+        let said = app.session.notices_since(mark);
+        assert!(said.iter().any(|n| n.text.ends_with("3 problems found, 2 layers not fully checked")), "{said:?}");
     }
 
     #[test]

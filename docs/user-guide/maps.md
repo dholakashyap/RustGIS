@@ -1291,7 +1291,8 @@ when it is asked for, as lightness alone tells few classes apart). It makes thre
 
 Each problem gives the two classes and colours, the value in each colour vision, and what can be
 done about it. `notChecked` names what it can't judge, and why: images, tiles, a layer coloured by
-an expression, blended, extruded or drawn as a heat map, and features that lie on one. It judges
+an expression, blended, extruded or drawn as a heat map, features that lie on one or on a layer read
+in place, and a see-through layer over areas, whose classes are compared on the basemap. It judges
 the symbols' colours, not the drawn pixels, and is no certificate of conformance. Example:
 `map.checkColors={"layers": "Land use"}` answers, say, `{"problems": [{"check": "alike", "layer":
 "Land use", "layerId": 3, "class": "Farm", "color": "#D6604D", "other": {"layer": "Land use",

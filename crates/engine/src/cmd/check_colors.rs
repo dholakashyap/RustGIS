@@ -45,6 +45,9 @@ const MOST_CLASSES: usize = 500;
 /// The most features of a class whose places are looked up in the layers below.
 const MOST_PLACES: usize = 200;
 
+/// A row that is in no class, as it isn't drawn.
+const NO_CLASS: u32 = u32::MAX;
+
 /// The most problems listed, and how many are without `limit`.
 const MOST_LISTED: usize = 2000;
 const LISTED: usize = 100;
@@ -151,11 +154,25 @@ struct Judged<'a> {
     layer: &'a Layer,
     kind: GeometryType,
     classes: Vec<Class>,
-    /// Each drawn row's class.
-    class_of: HashMap<usize, usize>,
+    /// Each row's class, or [`NO_CLASS`].
+    class_of: Vec<u32>,
     /// From longitude/latitude to its own coordinates, and back.
     from_lonlat: Option<Reprojection>,
     to_lonlat: Option<Reprojection>,
+}
+
+impl Judged<'_> {
+    /// The place of a row's class in `classes`; `None` when it isn't drawn.
+    fn class_at(&self, row: usize) -> Option<usize> {
+        self.class_of.get(row).filter(|c| **c != NO_CLASS).and_then(|c| usize::try_from(*c).ok())
+    }
+
+    /// Whether a polygon that was not read can lie at `place` (longitude/latitude): of a layer read
+    /// in place only the view's features are here.
+    fn may_miss(&self, place: Coord) -> bool {
+        let Some(source) = &self.layer.source else { return false };
+        source.info().is_none_or(|i| i.extent.is_empty() || i.extent.contains(place))
+    }
 }
 
 /// One item of the drawing order.
@@ -236,7 +253,7 @@ fn answer(job: &Job) -> CmdResult {
         if !job.asked(j.layer) {
             continue;
         }
-        if let Err(why) = alike(job, j, &items[at + 1..], paper, &mut problems)? {
+        if let Some(why) = alike(job, j, &items[at + 1..], paper, &mut problems)? {
             skip(&mut not_checked, j.layer, &["alike"], why);
         }
         let check = if j.kind == GeometryType::Polygon { "area" } else { "contrast" };
@@ -245,8 +262,9 @@ fn answer(job: &Job) -> CmdResult {
             skip(&mut not_checked, j.layer, &[check], "none of its features looked up has a place on the globe");
         }
         if unknown > 0 {
-            let reason =
-                format!("{unknown} of the {looked} features looked up lie on an image, tiles or a layer whose colours are not known");
+            let reason = format!(
+                "{unknown} of the {looked} features looked up lie on an image, tiles, or a layer that is read in place or whose colours are not known"
+            );
             skip(&mut not_checked, j.layer, &[check], &reason);
         }
     }
@@ -303,7 +321,7 @@ fn judged<'a>(map: &Map, l: &'a Layer, scale: f64) -> Result<Judgement<'a>, Stri
     let opacity = map.layer_opacity(l);
     let mut classes: Vec<Class> = Vec::new();
     let mut places: HashMap<Option<usize>, usize> = HashMap::new();
-    let mut class_of = HashMap::new();
+    let mut class_of = vec![NO_CLASS; ds.features.len()];
     for row in (0..ds.features.len()).filter(|r| rows.get(*r).copied().unwrap_or(false)) {
         if row.is_multiple_of(1024) {
             progress::check().map_err(|e| e.to_string())?;
@@ -319,7 +337,9 @@ fn judged<'a>(map: &Map, l: &'a Layer, scale: f64) -> Result<Judgement<'a>, Stri
         });
         if let Some(c) = classes.get_mut(place) {
             c.rows.push(row);
-            class_of.insert(row, place);
+        }
+        if let (Some(of), Ok(place)) = (class_of.get_mut(row), u32::try_from(place)) {
+            *of = place;
         }
     }
     let from_lonlat = Crs::LonLat.to(ds.coord_crs()).ok();
@@ -419,18 +439,22 @@ fn tenth(v: f64) -> f64 {
     (v * 10.0).floor() / 10.0
 }
 
-/// The classes of a Unique Values layer that look alike. The inner error says why they weren't
-/// compared.
-fn alike(job: &Job, j: &Judged, below: &[Item], paper: Rgba, out: &mut Vec<Problem>) -> Result<Result<(), &'static str>, String> {
+/// The classes of a Unique Values layer that look alike. It gives why they weren't compared, or
+/// only roughly.
+fn alike(job: &Job, j: &Judged, below: &[Item], paper: Rgba, out: &mut Vec<Problem>) -> Result<Option<&'static str>, String> {
     if !matches!(j.layer.renderer, Renderer::Unique { .. }) {
-        return Ok(Ok(()));
+        return Ok(None);
     }
     if j.classes.len() > MOST_CLASSES {
-        return Ok(Err("it has more than 500 classes"));
+        return Ok(Some("it has more than 500 classes"));
     }
-    if j.classes.iter().any(|c| c.color.is_some_and(|c| c.a() < 255)) && below.iter().any(|i| matches!(i, Item::Unknown(_))) {
-        return Ok(Err("it is see-through, over an image, tiles or a layer whose colours are not known"));
+    let see_through = j.classes.iter().any(|c| c.color.is_some_and(|c| c.a() < 255));
+    if see_through && below.iter().any(|i| matches!(i, Item::Unknown(_))) {
+        return Ok(Some("it is see-through, over an image, tiles or a layer whose colours are not known"));
     }
+    let areas = |i: &Item| matches!(i, Item::Judged(u) if u.classes.iter().any(|c| c.fill.is_some() || c.patterned));
+    let roughly = (see_through && below.iter().any(areas))
+        .then_some("it is see-through: its classes were compared as they look on the basemap, not on the areas under them");
     let mut pairs = Vec::new();
     for (a, first) in j.classes.iter().enumerate() {
         progress::check().map_err(|e| e.to_string())?;
@@ -465,7 +489,7 @@ fn alike(job: &Job, j: &Judged, below: &[Item], paper: Rgba, out: &mut Vec<Probl
         }
         out.push(Problem { check: "alike", touching: touch, share: value / ALIKE, row });
     }
-    Ok(Ok(()))
+    Ok(roughly)
 }
 
 /// Whether two classes differ in something other than their colour.
@@ -495,7 +519,7 @@ fn touching(j: &Judged, pairs: HashSet<(usize, usize)>) -> Result<HashSet<(usize
             }
             let Some(g) = ds.features.row(*row).and_then(|r| r.geometry()) else { continue };
             for near in j.layer.rows_touching(&g.extent()) {
-                let Some(b) = j.class_of.get(&near).copied().filter(|b| others.contains(b) && !found.contains(&(a, *b))) else { continue };
+                let Some(b) = j.class_at(near).filter(|b| others.contains(b) && !found.contains(&(a, *b))) else { continue };
                 if ds.features.row(near).and_then(|r| r.geometry()).is_some_and(|n| meet(&g, &n)) {
                     found.insert((a, b));
                 }
@@ -514,8 +538,11 @@ fn meet(a: &Geometry, b: &Geometry) -> bool {
     }
     // A millionth of their size: what rounding leaves between two copies of an edge.
     let near = one.width().max(one.height()).max(two.width()).max(two.height()) * 1e-6;
+    let within = |g: &Geometry, reach: &Extent| -> Vec<(Coord, Coord)> {
+        edges(g).filter(|(p, q)| reach.intersects(&Extent::from_points(*p, *q))).collect()
+    };
     let on = |of: &Geometry, other: &Geometry, reach: Extent| {
-        let edges: Vec<(Coord, Coord)> = edges(other).filter(|(p, q)| reach.intersects(&Extent::from_points(*p, *q))).collect();
+        let edges = within(other, &reach);
         corners(of)
             .filter(|c| c.x >= reach.min_x - near && c.x <= reach.max_x + near && c.y >= reach.min_y - near && c.y <= reach.max_y + near)
             .any(|c| edges.iter().any(|(p, q)| off(c, *p, *q) <= near) || holds(other, c))
@@ -526,7 +553,18 @@ fn meet(a: &Geometry, b: &Geometry) -> bool {
         e.expand(Coord::new(e.max_x + near, e.max_y + near));
         e
     };
-    on(a, b, reach(&one)) || on(b, a, reach(&two))
+    // Two that cross have an area in common, though no corner of one need be in the other.
+    let crossed = || {
+        let others = within(b, &one);
+        within(a, &two).iter().any(|e| others.iter().any(|o| cross(*e, *o)))
+    };
+    on(a, b, reach(&one)) || on(b, a, reach(&two)) || crossed()
+}
+
+/// Whether two edges cross inside both of them.
+fn cross((a, b): (Coord, Coord), (c, d): (Coord, Coord)) -> bool {
+    let side = |p: Coord, q: Coord, r: Coord| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
 }
 
 fn rings(g: &Geometry) -> impl Iterator<Item = &Vec<Coord>> {
@@ -630,11 +668,14 @@ fn under(items: &[Item], at: usize, place: Coord, paper: Rgba) -> Option<(Under,
             Item::Unknown(None) => return None,
             Item::Unknown(Some(e)) if e.contains(place) => return None,
             Item::Judged(j) if j.kind == GeometryType::Polygon => {
+                if j.may_miss(place) {
+                    return None;
+                }
                 let Some(own) = j.from_lonlat.as_ref()?.point(place) else { continue };
                 // The last row is drawn on top.
                 let rows = j.layer.rows_touching(&Extent::from_points(own, own));
                 for row in rows.into_iter().rev() {
-                    let Some(c) = j.class_of.get(&row).copied() else { continue };
+                    let Some(c) = j.class_at(row) else { continue };
                     let Some(class) = j.classes.get(c).filter(|c| c.fill.is_some() || c.patterned) else { continue };
                     if !row_holds(&j.layer.dataset, row, own) {
                         continue;
