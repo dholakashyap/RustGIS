@@ -1272,35 +1272,34 @@ Effect** (tilt-shift blur, film grain) and **Postprocessing** (brightness, contr
 sepia). The **Color Vision** simulator shows the map as people with protanopia, deuteranopia,
 tritanopia or achromatopsia see it (on screen only; exports are untouched).
 
-`map.checkColors` (for scripts and agents; no button yet) lists the colours that are hard to tell
-apart, without changing the project. It checks the symbols as they are drawn at the map's scale, in
-normal vision and as people with protanopia, deuteranopia and tritanopia see them, and judges each
-by the worst (`vision` picks others; achromatopsia, as in a black and white print, is checked only
-when it is asked for, as lightness alone tells few classes apart). It makes three checks:
+`map.checkColors` (for scripts and agents; no button yet) lists the classes of a Unique Values layer
+whose colours are hard to tell apart, without changing the project. It compares the classes drawn at
+the map's scale with each other, in normal vision and as people with protanopia, deuteranopia and
+tritanopia see them, and judges each pair by the worst (`vision` picks others; achromatopsia, as in a
+black and white print, is checked only when it is asked for, as lightness alone tells few classes
+apart). Two classes look alike when they are less than 8 apart in OKLab, where black and white are 100
+apart. Classes whose polygons touch each other come first, then the most alike.
 
-- `alike`: two classes of a Unique Values layer less than 8 apart in OKLab, where black and white
-  are 100 apart. Polygon classes that touch each other come first. Lines of which one is twice as
-  wide, points with another marker or half as large again, and polygons with a pattern are told
-  apart by that. The classes of Graduated Colors are meant to be close, and aren't compared.
-- `contrast`: a line or a marker with a contrast ratio under 3:1 (WCAG 2.2, 1.4.11) to what is
-  drawn under it. That is looked up in the polygon layers below at up to 200 of each class's
-  features, at a line's middle vertex; where there is none, it is the basemap's land colour. The
-  best of its strokes, or of its fill and outline, counts. `features` says at how many of the
-  `lookedUp` ones that is so, and `classFeatures` how many the class has.
-- `area`: the same for a polygon, by its fill or its outline.
+Lines of which one is twice as wide or only one is dashed, points with another marker or half as
+large again, and polygons with another pattern are told apart by that. Two classes with the same hatch
+are compared by its colours. Of classes with as many strokes or fills as each other, the two that
+differ most count.
 
 Each problem gives the two classes and colours, the value in each colour vision, and what can be
-done about it. `notChecked` names what it can't judge, and why: images, tiles, a layer coloured by
-an expression, blended, extruded or drawn as a heat map, features that lie on one or on a layer read
-in place, and a see-through layer over areas, whose classes are compared on the basemap. It judges
-the symbols' colours, not the drawn pixels, and is no certificate of conformance. Example:
-`map.checkColors={"layers": "Land use"}` answers, say, `{"problems": [{"check": "alike", "layer":
-"Land use", "layerId": 3, "class": "Farm", "color": "#D6604D", "other": {"layer": "Land use",
-"layerId": 3, "class": "Forest", "color": "#78963C"}, "value": 1.1, "needed": 8.0, "vision":
+done about it. `problemCount` counts all of them, also past `limit`. `notChecked` names what it can't
+judge, and why: a layer that isn't drawn by Unique Values, or is coloured by an expression, blended,
+extruded or drawn as a heat map; a class drawn with a gradient or an image; and a see-through layer
+over others, whose classes are compared on the map's background. In a layer of more than 2 million
+polygons, or with very many corners, `touching` is `null` where it could not be looked up. It doesn't
+compare the layer with what is under it. It judges the symbols' colours, not the drawn pixels, and is
+no certificate of conformance. Example: `map.checkColors={"layer": "Land use"}` answers, say,
+`{"problems": [{"check": "alike", "layer": "Land use", "layerId": 3, "class": "Farm", "color":
+"#D6604D", "other": {"class": "Forest", "color": "#78963C"}, "value": 1.1, "needed": 8.0, "vision":
 "deuteranopia", "byVision": {"normal": 20.3, "protanopia": 9.5, "deuteranopia": 1.1, "tritanopia":
-21.8}, "touching": true, "advice": "make one of them clearly lighter or darker, or give it a
+21.8}, "touching": true, "advice": "make one of them clearly lighter or darker, or give it another
 pattern"}], "problemCount": 1, "truncated": false, "notChecked": []}`. In the app the work is on a
-thread of its own, with progress and **Cancel**.
+thread of its own, with progress and **Cancel**, also as a line of a script; there it goes before the
+lines that change layers.
 
 **View › Display › Graticule** (`map.graticule`) draws a graticule over the basemap; its arrow picks the type, and
 picking one shows it:

@@ -729,16 +729,6 @@ impl Rgba {
         let ([l, a, b], [m, c, d]) = (oklab(self), oklab(other));
         ((l - m).powi(2) + (a - c).powi(2) + (b - d).powi(2)).sqrt() * 100.0
     }
-
-    /// The contrast ratio of two opaque colours, 1 to 21 (WCAG 2.2).
-    pub fn contrast(self, other: Rgba) -> f64 {
-        let light = |c: Rgba| {
-            let [r, g, b] = c.linear();
-            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
-        };
-        let (a, b) = (light(self), light(other));
-        a.max(b) / a.min(b)
-    }
 }
 
 /// A colour's OKLab coordinates (L, a, b), from its sRGB.
@@ -793,13 +783,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn colours_are_compared_by_distance_and_contrast() {
+    fn colours_are_compared_by_distance() {
         let (black, white) = (Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255));
         assert!((black.distance(white) - 100.0).abs() < 0.01, "{}", black.distance(white));
-        assert!((black.contrast(white) - 21.0).abs() < 1e-9);
-        assert_eq!((white.distance(white), white.contrast(white)), (0.0, 1.0));
-        // The lightest grey that passes 4.5:1 on white, a known pair.
-        assert!((Rgba::rgb(0x76, 0x76, 0x76).contrast(white) - 4.54).abs() < 0.01);
+        assert_eq!(white.distance(white), 0.0);
         for v in 0..=255 {
             let c = Rgba::rgb(v, 255 - v, v / 2);
             assert_eq!(Rgba::from_linear(c.linear()), c);

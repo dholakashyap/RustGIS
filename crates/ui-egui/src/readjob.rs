@@ -560,6 +560,7 @@ fn run_presented(
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "map.checkColors"
                 | "analysis.lineOfSight"
                 | "profile.create"
                 | "profile.autoComplete"
@@ -745,6 +746,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
             | "data.profile"
             | "data.explore"
             | "layer.sizeBy"
+            | "map.checkColors"
             | "analysis.route"
             | "analysis.simulate"
     )
@@ -3846,9 +3848,13 @@ mod tests {
         assert!(app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
     }
 
+    /// The colour check runs on a thread of its own, asked for directly or by a script's line.
     #[test]
     fn colours_are_checked_on_the_worker_and_nothing_changes() {
         let mut app = RustGisApp::with_sample();
+        let id = app.session.map().layer_by_name("Countries").unwrap().id;
+        app.session.run("layer.symbology", &json!({"layer": id, "type": "unique", "field": "continent", "ramp": "Ember"})).unwrap();
+        app.session.active_layer = Some(id);
         app.reads_off_frame = true;
         let (mark, undo) = (app.session.notice_mark(), app.session.undo_depth());
         let started = app.run_by_user("map.checkColors", Value::Null).unwrap();
@@ -3856,13 +3862,10 @@ mod tests {
         landed(&mut app, 60);
         let said = app.session.notices_since(mark);
         assert!(said.iter().any(|n| n.text.starts_with("Check Map Colors: ")), "{said:?}");
+        let script = json!({"script": "map.checkColors {\"layer\": \"Countries\"}"});
+        assert_eq!(app.run_by_user("script.run", script).unwrap()["started"], "Run Script");
+        landed(&mut app, 60);
         assert_eq!(app.session.undo_depth(), undo);
-        // One layer named for two checks is one layer; tiles have no id.
-        let named = json!([{"layer": "Land", "layerId": 1}, {"layer": "Land", "layerId": 1}, {"layer": "Tiles", "layerId": null}]);
-        let mark = app.session.notice_mark();
-        crate::color_check_said(&mut app, Landed::Ran(Ok(json!({"problemCount": 3, "notChecked": named}))));
-        let said = app.session.notices_since(mark);
-        assert!(said.iter().any(|n| n.text.ends_with("3 problems found, 2 layers not fully checked")), "{said:?}");
     }
 
     #[test]

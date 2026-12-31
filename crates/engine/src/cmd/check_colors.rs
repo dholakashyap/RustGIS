@@ -1,88 +1,88 @@
-//! `map.checkColors` (#6286): the colours of the map's symbols that are hard to tell apart, in
-//! normal vision and as people with a colour vision deficiency see them. It changes nothing.
+//! `map.checkColors` (#6286): the classes of a Unique Values layer whose colours are hard to tell
+//! apart, in normal vision and as people with a colour vision deficiency see them. It changes
+//! nothing.
 //!
-//! Three checks:
-//!
-//! - `alike`: two classes of a Unique Values layer closer than [`ALIKE`];
-//! - `contrast`: a line's or a marker's colours under [`CONTRAST`] against what is drawn under it;
-//! - `area`: the same of a polygon's fill and outline.
-//!
-//! What is under a symbol is looked up in the layers below at a place of its features, so a road
-//! is compared with the areas it crosses and not with every colour of the map. It is a check of the
-//! symbols' colours, not of the drawn pixels: what it can't judge is named in `notChecked`.
+//! It is a check of the symbols' colours, not of the drawn pixels: what it can't judge is named in
+//! `notChecked`. What lies under the layer isn't looked at.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use rustgis_data::geometry::polygon_contains;
-use rustgis_data::raster::{Crs, Reprojection};
-use rustgis_data::{Dataset, Geometry, GeometryType, progress};
+use rustgis_data::{Geometry, GeometryType, progress};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::color::Rgba;
 use rustgis_map::effects::Blend;
-use rustgis_map::fills::FillPattern;
-use rustgis_map::symbology::{Marker, OTHER_VALUES, Renderer, Symbol};
+use rustgis_map::fills::{FillLayer, FillPattern};
+use rustgis_map::symbology::{Classer, Dash, LineStroke, Marker, OTHER_VALUES, Renderer, Symbol};
 use rustgis_map::view::ColorVision;
 use rustgis_map::{Drawn, Layer, Map};
 use serde_json::{Value, json};
 
-use super::label_report::named;
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
-/// The key the answer prepared on a thread is taken by.
-const KEY: &str = "map.checkColors";
+const NAME: &str = "map.checkColors";
+const TITLE: &str = "Check Map Colors";
 
 /// Two classes closer than this look alike: a hundredth of the way from black to white in OKLab
 /// is 1, about half of what is just noticed side by side. Apart on a map, and small, colours need
 /// several times that.
 const ALIKE: f64 = 8.0;
 
-/// The least contrast ratio of a graphical object with what is beside it (WCAG 2.2, 1.4.11).
-const CONTRAST: f64 = 3.0;
-
 /// The most classes of a layer compared with each other.
 const MOST_CLASSES: usize = 500;
-
-/// The most features of a class whose places are looked up in the layers below.
-const MOST_PLACES: usize = 200;
-
-/// A row that is in no class, as it isn't drawn.
-const NO_CLASS: u32 = u32::MAX;
 
 /// The most problems listed, and how many are without `limit`.
 const MOST_LISTED: usize = 2000;
 const LISTED: usize = 100;
 
-/// Markers, or lines, this many times the size of the other are told apart by it.
+/// Markers, lines, or a pattern's marks this many times the size of the other are told apart by it.
 const OTHER_SIZE: f32 = 1.5;
 const OTHER_WIDTH: f32 = 2.0;
 
+/// Hatches that differ by at least this many degrees are told apart by it.
+const OTHER_ANGLE: f32 = 15.0;
+
+/// A row that is in no class, as it isn't drawn.
+const NO_CLASS: u32 = u32::MAX;
+
+/// The most polygons looked at for those that touch: 48 bytes are kept of each.
+const MOST_AREAS: usize = if cfg!(test) { 5_000 } else { 2_000_000 };
+
+/// The most edges of one polygon kept to compare with another's: 32 bytes each.
+const MOST_EDGES: usize = 1_000_000;
+
+/// The most steps taken to find those that touch: pairs of polygons and of edges compared, and
+/// corners read. Some seconds of work.
+const MOST_STEPS: u64 = if cfg!(test) { 5_000_000 } else { 500_000_000 };
+
+/// Cancel is looked at every this many steps, or rows.
+const LOOK_EVERY: usize = 4096;
+
 pub(super) fn command() -> C {
-    C::new("map.checkColors", "Check Map Colors", "View › Accessibility", check)
+    C::new(NAME, TITLE, "View › Accessibility", check)
         .scoped_read(crate::ScopedRead::Native)
-        .read_ahead("Check Map Colors", true, prepare)
+        .read_ahead(TITLE, true, prepare)
+        .on_a_copy(OnACopy::UnlessItTouchesFiles)
         .roles(&[])
         .effects(crate::policy::Effects::NONE)
         .view()
         .params(
-            r#"{"layers"?: name|id|[names or ids] (none: every layer drawn at the map's scale), "vision"?: code|[codes] of map.colorVision to check with (normal, protanopia, deuteranopia and tritanopia; achromatopsia, as in a black and white print, only when given), "limit"?: 1 to 2000 (the most problems listed; 100)} → {problems: [{"check": "alike" (two classes of a Unique Values layer) | "contrast" (a line or marker and what is under it) | "area" (a polygon, its outline too, and what is under it), "layer", "layerId", "class": label | null, "color": text (#RRGGBB, as drawn), "other": {"layer", "layerId", "class", "color"} (the basemap: layer null), "value": the colour distance (alike: 0 to about 100) or contrast ratio (1 to 21), "needed": 8 or 3, "vision": where it is worst, "byVision": {code: value}, "touching"?: bool (alike polygons: some share a boundary), "features"?: how many of those "lookedUp"? (at most 200, spread over the "classFeatures"? of the class), "advice": text}], problemCount: all found, truncated: bool, notChecked: [{"layer", "layerId", "checks": ["alike" | "contrast" | "area"], "reason"}]}: classes that touch come first, then the worst; it judges the symbols' colours, not the drawn pixels, is no certificate of conformance, and changes nothing"#,
+            r#"{"layer"?: name|id (one drawn by Unique Values; none: the active one), "vision"?: code|[codes] of map.colorVision to check with (normal, protanopia, deuteranopia and tritanopia; achromatopsia, as in a black and white print, only when given), "limit"?: 1 to 2000 (the most problems listed; 100)} → {problems: [{"check": "alike", "layer", "layerId", "class": label, "color": text (#RRGGBB, as drawn), "other": {"class", "color"}, "value": the colour distance (0 to about 100), "needed": 8, "vision": where it is worst, "byVision": {code: value}, "touching"?: bool (polygons: some of the two share a boundary or overlap; null: not known), "advice": text}], problemCount: all found, truncated: bool, notChecked: [{"class": label | null (the layer, or all of it), "reason"}]}: classes that touch come first, then the most alike; it judges the symbols' colours, not the drawn pixels, is no certificate of conformance, and changes nothing"#,
         )
 }
 
 /// What the answer is made from, taken where the command is asked.
+#[derive(Clone)]
 struct Job {
     map: Map,
-    /// The layers asked for, or all of them.
-    layers: Option<Vec<u32>>,
+    layer: u32,
     vision: Vec<ColorVision>,
     limit: usize,
 }
 
 impl Job {
     fn of(s: &Session, p: &Value) -> Result<Job, String> {
-        let layers = match p.get("layers") {
-            None | Some(Value::Null) => None,
-            Some(given) => Some(named(s.map(), given)?),
-        };
+        let layer = s.layer_id(p)?;
         let code = |v: &Value| {
             let code = v.as_str().ok_or("vision is a colour vision's code, or a list of them")?;
             ColorVision::from_code(code).ok_or_else(|| format!("unknown colour vision '{code}'"))
@@ -108,234 +108,190 @@ impl Job {
                 .filter(|n| (1..=MOST_LISTED).contains(n))
                 .ok_or_else(|| format!("limit must be a whole number from 1 to {MOST_LISTED}"))?,
         };
-        Ok(Job { map: s.map().detached(), layers, vision, limit })
+        Ok(Job { map: s.map().detached(), layer, vision, limit })
     }
 
-    fn asked(&self, l: &Layer) -> bool {
-        self.layers.as_ref().is_none_or(|ids| ids.contains(&l.id))
+    /// Whether the layer is still drawn as it was for `was`, so that its answer holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn same(&self, was: &Job) -> bool {
+        let (Some(a), Some(b)) = (self.map.layer(self.layer), was.map.layer(was.layer)) else { return false };
+        self.layer == was.layer
+            && a.dataset.features.shares(&b.dataset.features)
+            && a.dataset.fields == b.dataset.fields
+            && (&a.renderer, &a.line_strokes, &a.fill_layers) == (&b.renderer, &b.line_strokes, &b.fill_layers)
+            && (&a.symbol_by, &a.size_by, a.stroke_levels) == (&b.symbol_by, &b.size_by, b.stroke_levels)
+            && (&a.definition_query, a.visible) == (&b.definition_query, b.visible)
+            && unsupported(&self.map, a) == unsupported(&was.map, b)
+            && self.map.layer_opacity(a) == was.map.layer_opacity(b)
+            && self.map.scale() == was.map.scale()
     }
+}
+
+/// The answer made ahead, for the command to take.
+struct Ahead {
+    /// What a script's line compares with the layer it finds.
+    #[cfg(not(target_arch = "wasm32"))]
+    job: Job,
+    done: CmdResult,
+    /// Keeps the rows read in Undo's memory budget while the read holds them.
+    _retained: crate::undo_memory::ReadRows,
 }
 
 fn prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let job = Job::of(s, p)?;
-    let work = super::reads::ahead("Check Map Colors", KEY.into(), move || answer(&job));
-    Ok(super::reads::Preparation { work: Some(work), ..Default::default() })
+    let retained = retain(s, &job);
+    let work = super::reads::ahead(TITLE, NAME.into(), move || {
+        let done = answer(&job);
+        Ahead {
+            #[cfg(not(target_arch = "wasm32"))]
+            job,
+            done,
+            _retained: retained,
+        }
+    });
+    Ok(Some(work).into())
 }
 
+fn retain(s: &Session, job: &Job) -> crate::undo_memory::ReadRows {
+    let rows = job.map.layer(job.layer).map(|l| l.dataset.features.pieces().collect());
+    s.undo_memory.readers().retain(rows.unwrap_or_default())
+}
+
+/// The desktop compares the classes on a thread of its own, for a script's line too. A caller
+/// without a window does it here, and so does the browser, which has one thread.
 fn check(s: &mut Session, p: &Value) -> CmdResult {
-    match super::reads::take::<CmdResult>(s, KEY) {
-        Some(done) => done,
-        // A script or the command line checks the map here.
-        None => answer(&Job::of(s, p)?),
+    if let Some(ahead) = super::reads::take::<Ahead>(s, NAME) {
+        return ahead.done;
     }
+    let job = Job::of(s, p)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(ahead) = super::gp::take_read::<Ahead>(s, NAME, p)? {
+            return if job.same(&ahead.job) {
+                ahead.done
+            } else {
+                Err("the layer changed while its colours were checked: ask again".into())
+            };
+        }
+        if s.statistics_window_thread == Some(std::thread::current().id()) {
+            return Err(format!(
+                "checking colours needs the desktop background read queue: run {NAME} directly, or in a script before the lines that change layers"
+            ));
+        }
+    }
+    let done = answer(&job);
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) {
+        let retained = retain(s, &job);
+        super::gp::record_read(s, NAME, p, Ahead { job, done: done.clone(), _retained: retained });
+    }
+    done
 }
 
-/// A class of a layer as it is drawn: the one symbol of a layer without classes too.
+/// A class of a layer as it is drawn.
 struct Class {
     label: Option<String>,
-    /// The colour it is known by, see-through as it is drawn; `None` when it draws nothing, or an
-    /// image.
-    color: Option<Rgba>,
-    /// Every colour that can make it stand out: its strokes, or its fill and its outline.
-    marks: Vec<Rgba>,
-    /// A polygon's fill as it covers what is under it.
-    fill: Option<Rgba>,
-    /// A fill of lines or markers, which tell classes of one colour apart.
-    patterned: bool,
+    /// The colours of its strokes or fills as they look on the map's background and on each other,
+    /// the top one last, without those that another covers; of a marker its fill, or its outline
+    /// where that is clear. Empty when it draws nothing.
+    colors: Vec<Rgba>,
+    /// A polygon's fills. None: only its outline is drawn.
+    patterns: Vec<FillPattern>,
+    /// Why its colours can't be judged.
+    unknown: Option<&'static str>,
+    /// Whether what is under it shows through.
+    see_through: bool,
     marker: Marker,
     size: f32,
     width: f32,
-    /// Its drawn features.
-    rows: Vec<usize>,
+    dash: Option<Dash>,
 }
 
-/// A layer whose colours can be judged.
-struct Judged<'a> {
-    layer: &'a Layer,
-    kind: GeometryType,
-    classes: Vec<Class>,
-    /// Each row's class, or [`NO_CLASS`].
-    class_of: Vec<u32>,
-    /// From longitude/latitude to its own coordinates, and back.
-    from_lonlat: Option<Reprojection>,
-    to_lonlat: Option<Reprojection>,
-}
-
-impl Judged<'_> {
-    /// The place of a row's class in `classes`; `None` when it isn't drawn.
-    fn class_at(&self, row: usize) -> Option<usize> {
-        self.class_of.get(row).filter(|c| **c != NO_CLASS).and_then(|c| usize::try_from(*c).ok())
-    }
-
-    /// Whether a polygon that was not read can lie at `place` (longitude/latitude): of a layer read
-    /// in place only the view's features are here.
-    fn may_miss(&self, place: Coord) -> bool {
-        let Some(source) = &self.layer.source else { return false };
-        source.info().is_none_or(|i| i.extent.is_empty() || i.extent.contains(place))
-    }
-}
-
-/// One item of the drawing order.
-enum Item<'a> {
-    Judged(Box<Judged<'a>>),
-    /// Colours there are not known: anywhere in the extent (longitude/latitude), or everywhere.
-    Unknown(Option<Extent>),
-}
-
-/// What is drawn under a symbol at one place.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Under {
-    /// The class of the layer at this place of the drawing order.
-    Class(usize, usize),
-    Basemap,
-}
-
-struct Problem {
-    check: &'static str,
-    touching: bool,
-    /// How much of what is needed there is: the least first.
-    share: f64,
-    row: Value,
-}
-
-/// The problems found: all are counted, and no more are kept than are listed, with some to spare.
-struct Found {
-    kept: Vec<Problem>,
-    count: usize,
-    limit: usize,
-}
-
-impl Found {
-    fn push(&mut self, p: Problem) {
-        self.count += 1;
-        self.kept.push(p);
-        if self.kept.len() >= self.limit.saturating_mul(2) {
-            self.cut();
-        }
-    }
-
-    /// Classes that touch come first, then the worst of each check.
-    fn cut(&mut self) {
-        let first = |p: &Problem| (["alike", "contrast", "area"].iter().position(|c| *c == p.check), !p.touching);
-        self.kept.sort_by(|a, b| first(a).cmp(&first(b)).then(a.share.total_cmp(&b.share)));
-        self.kept.truncate(self.limit);
-    }
+/// Two classes that look alike.
+struct Pair {
+    a: usize,
+    b: usize,
+    value: f64,
+    /// Whether some of their polygons touch; `None` where that isn't known.
+    touching: Option<bool>,
 }
 
 fn answer(job: &Job) -> CmdResult {
-    let scale = job.map.scale();
+    let l = job.map.layer(job.layer).ok_or("no such layer")?;
     let mut not_checked: Vec<Value> = Vec::new();
-    let skip = |out: &mut Vec<Value>, l: &Layer, checks: &[&str], reason: &str| {
-        if job.asked(l) {
-            out.push(json!({"layer": l.name, "layerId": l.id, "checks": checks, "reason": reason}));
+    let skip = |out: &mut Vec<Value>, class: Option<&str>, reason: &str| out.push(json!({"class": class, "reason": reason}));
+    let (mut pairs, mut classes) = (Vec::new(), Vec::new());
+    match unsupported(&job.map, l) {
+        Some(why) => skip(&mut not_checked, None, why),
+        None => {
+            let class_of;
+            (classes, class_of) = drawn_classes(job, l)?;
+            for class in &classes {
+                if let Some(why) = class.unknown {
+                    skip(&mut not_checked, class.label.as_deref(), why);
+                }
+            }
+            if l.is_streamed() {
+                skip(&mut not_checked, None, "it is read in place: only the classes of the features read for the view were compared");
+            }
+            let kind = l.geometry_type();
+            if [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon].into_iter().any(|k| k != kind && l.has_geometry(k)) {
+                skip(
+                    &mut not_checked,
+                    None,
+                    "it holds shapes of more than one kind: its classes were compared as those of its own kind are drawn",
+                );
+            }
+            if classes.len() > MOST_CLASSES {
+                skip(&mut not_checked, None, "it has more than 500 classes");
+            } else {
+                if classes.iter().any(|c| c.see_through) && covers_something(&job.map, l) {
+                    skip(
+                        &mut not_checked,
+                        None,
+                        "it is see-through: its classes were compared as they look on the map's background, not on what is under them",
+                    );
+                }
+                pairs = alike(job, l, &classes)?;
+            }
+            if l.geometry_type() == GeometryType::Polygon && !pairs.is_empty() && !touching(l, &class_of, &mut pairs)? {
+                skip(
+                    &mut not_checked,
+                    None,
+                    "it has too many polygons or corners to look at them all for those that touch: \"touching\" is null where that isn't known",
+                );
+            }
         }
+    }
+    // Classes that touch come first, as those are compared side by side, then the most alike.
+    let first = |p: &Pair| match p.touching {
+        Some(true) => 0,
+        None => 1,
+        Some(false) => 2,
     };
-    let mut items: Vec<Item> = Vec::new();
-    let order = job.map.draw_order();
-    progress::begin(order.len().saturating_mul(2));
-    for drawn in order {
-        progress::step(1).map_err(|e| e.to_string())?;
-        match drawn {
-            Drawn::Tile(i) => {
-                if let Some(t) = job.map.tiles.get(i).filter(|t| t.visible && t.opacity > 0.0) {
-                    if job.layers.is_none() {
-                        not_checked.push(json!({"layer": t.name, "layerId": null, "checks": ["contrast"], "reason": "map tiles: their colours are not looked at"}));
-                    }
-                    items.push(Item::Unknown(None));
-                }
-            }
-            Drawn::Layer(i) => {
-                let Some(l) = job.map.layers.get(i) else { continue };
-                if !job.map.draws_at(l, scale) {
-                    if job.layers.is_some() {
-                        skip(&mut not_checked, l, &["alike", "contrast", "area"], "it is not drawn at the map's scale");
-                    }
-                    continue;
-                }
-                // Only what covers an area is looked at for the layers above it.
-                if !job.asked(l) && !covers(l) {
-                    continue;
-                }
-                match judged(&job.map, l, scale)? {
-                    Ok(j) => {
-                        if l.is_streamed() {
-                            let check = if j.kind == GeometryType::Polygon { "area" } else { "contrast" };
-                            let checks: &[&str] = if matches!(l.renderer, Renderer::Unique { .. }) { &["alike", check] } else { &[check] };
-                            skip(&mut not_checked, l, checks, "it is read in place: only the features read for the view were checked");
-                        }
-                        items.push(Item::Judged(Box::new(j)));
-                    }
-                    Err(Some(why)) => {
-                        skip(&mut not_checked, l, &["alike", "contrast", "area"], why);
-                        if covers(l) {
-                            // An inverted layer fills all that is outside its polygons.
-                            items.push(Item::Unknown((!l.inverted).then(|| l.extent())));
-                        }
-                    }
-                    // It has nothing to draw.
-                    Err(None) => {}
-                }
-            }
-        }
-    }
-    let paper = job.map.palette().1.with_alpha(255);
-    let mut problems = Found { kept: Vec::new(), count: 0, limit: job.limit };
-    for (at, item) in items.iter().enumerate() {
-        progress::step(1).map_err(|e| e.to_string())?;
-        let Item::Judged(j) = item else { continue };
-        if !job.asked(j.layer) {
-            continue;
-        }
-        if let Some(why) = alike(job, j, &items[at + 1..], paper, &mut problems)? {
-            skip(&mut not_checked, j.layer, &["alike"], why);
-        }
-        let check = if j.kind == GeometryType::Polygon { "area" } else { "contrast" };
-        let (looked, unknown) = contrast(job, j, &items, at, paper, &mut problems)?;
-        if looked == 0 && j.classes.iter().any(|c| !c.marks.is_empty()) {
-            let why = match j.to_lonlat {
-                Some(_) => "none of its features looked up has a place on the globe",
-                None => "its coordinates can't be converted to longitude and latitude",
-            };
-            skip(&mut not_checked, j.layer, &[check], why);
-        }
-        if unknown > 0 {
-            let reason = format!(
-                "{unknown} of the {looked} features looked up lie on an image, tiles, or a layer that is read in place or whose colours are not known"
-            );
-            skip(&mut not_checked, j.layer, &[check], &reason);
-        }
-    }
-    problems.cut();
-    let count = problems.count;
-    let rows: Vec<Value> = problems.kept.into_iter().map(|p| p.row).collect();
-    Ok(json!({"truncated": rows.len() < count, "problems": rows, "problemCount": count, "notChecked": not_checked}))
+    pairs.sort_by(|p, q| first(p).cmp(&first(q)).then(p.value.total_cmp(&q.value)).then((p.a, p.b).cmp(&(q.a, q.b))));
+    let count = pairs.len();
+    let problems: Vec<Value> = pairs.iter().take(job.limit).filter_map(|p| problem(job, l, &classes, p)).collect();
+    Ok(json!({"truncated": problems.len() < count, "problems": problems, "problemCount": count, "notChecked": not_checked}))
 }
 
-/// Whether a layer can change the colour under what is drawn above it: lines and points hide too
-/// little to count, unless points are drawn together as a heat map or bins.
-fn covers(l: &Layer) -> bool {
-    l.is_raster() || l.graphics || l.geometry_type() == GeometryType::Polygon || l.heat_map().is_some() || l.bins_points()
-}
-
-/// A layer to judge, or why it can't be: `None` when it draws nothing.
-type Judgement<'a> = Result<Judged<'a>, Option<&'static str>>;
-
-/// The classes of a layer and the colours they are drawn in. The inner error says why they can't be
-/// judged, or `None` when it draws nothing.
-fn judged<'a>(map: &Map, l: &'a Layer, scale: f64) -> Result<Judgement<'a>, String> {
+/// Why none of a layer's classes can be compared.
+fn unsupported(map: &Map, l: &Layer) -> Option<&'static str> {
     let kind = l.geometry_type();
-    if l.is_raster() {
-        return Ok(Err(Some("it is an image: its colours are not looked at")));
-    }
-    if kind == GeometryType::None {
-        return Ok(Err(None));
-    }
     let by = &l.symbol_by;
-    let by_expression = if kind == GeometryType::Polyline { by.stroke.is_some() } else { by.fill.is_some() || by.stroke.is_some() };
-    let why = if by_expression {
-        "it is coloured by an expression"
+    let by_expression = by.stroke.is_some() || (kind != GeometryType::Polyline && by.fill.is_some());
+    let why = if l.is_raster() {
+        "it is an image: its colours are not looked at"
+    } else if kind == GeometryType::None {
+        "it is a table: it has nothing to draw"
     } else if l.graphics {
         "its graphics have colours of their own"
+    } else if !matches!(l.renderer, Renderer::Unique { .. }) {
+        "it is not drawn by Unique Values"
+    } else if !map.draws_at(l, map.scale()) {
+        "it is not drawn at the map's scale"
+    } else if by_expression {
+        "it is coloured by an expression"
     } else if l.blend != Blend::Normal || l.feature_blend != Blend::Normal {
         "it is blended with what is under it"
     } else if l.heat_map().is_some() || l.bins_points() || l.clusters().is_some() {
@@ -349,110 +305,189 @@ fn judged<'a>(map: &Map, l: &'a Layer, scale: f64) -> Result<Judgement<'a>, Stri
     } else if l.tone.is_some() {
         "its tone is changed"
     } else {
-        ""
+        return None;
     };
-    if !why.is_empty() {
-        return Ok(Err(Some(why)));
-    }
+    Some(why)
+}
+
+/// Whether anything is drawn under a layer.
+fn covers_something(map: &Map, l: &Layer) -> bool {
+    let below =
+        map.draw_order().into_iter().skip_while(|d| !matches!(d, Drawn::Layer(i) if map.layers.get(*i).is_some_and(|x| x.id == l.id)));
+    below.skip(1).any(|d| match d {
+        Drawn::Layer(i) => map.layers.get(i).is_some_and(|x| map.draws_at(x, map.scale())),
+        Drawn::Tile(i) => map.tiles.get(i).is_some_and(|t| t.visible && t.opacity > 0.0),
+    })
+}
+
+/// The classes of the features drawn, and each row's place among them, or [`NO_CLASS`].
+fn drawn_classes(job: &Job, l: &Layer) -> Result<(Vec<Class>, Vec<u32>), String> {
     let ds = &l.dataset;
+    let scale = job.map.scale();
     let env = rustgis_data::query::Env::default().at_scale(Some(scale));
     let rows = l.drawn_rows_with_checked(scale, &env).map_err(|e| e.to_string())?;
     let classer = l.renderer.classer_with(ds, env);
-    let opacity = map.layer_opacity(l);
+    let opacity = job.map.layer_opacity(l);
+    let paper = job.map.palette().1.with_alpha(255);
     let mut classes: Vec<Class> = Vec::new();
-    let mut places: HashMap<Option<usize>, usize> = HashMap::new();
+    let mut places: HashMap<Option<usize>, u32> = HashMap::new();
     let mut class_of = vec![NO_CLASS; ds.features.len()];
-    for row in (0..ds.features.len()).filter(|r| rows.get(*r).copied().unwrap_or(false)) {
-        if row.is_multiple_of(1024) {
-            progress::check().map_err(|e| e.to_string())?;
+    progress::begin(class_of.len());
+    for (row, of) in class_of.iter_mut().enumerate() {
+        if row.is_multiple_of(LOOK_EVERY) {
+            progress::step((rows.len() - row).min(LOOK_EVERY)).map_err(|e| e.to_string())?;
         }
-        if !ds.features.has_geometry(row) {
+        let drawn = rows.get(row).copied().unwrap_or(false) && ds.features.has_geometry(row);
+        if !drawn || l.renderer.switched_off_with(ds, row, &classer) {
             continue;
         }
         let key = l.renderer.class_key(ds, row, &classer);
-        // A row in no class of Graduated Colors is drawn with the renderer's own symbol for it.
-        let place = *places.entry(key).or_insert_with(|| {
-            classes.push(class(l, kind, row, key, opacity));
-            classes.len() - 1
-        });
-        if let Some(c) = classes.get_mut(place) {
-            c.rows.push(row);
-        }
-        if let (Some(of), Ok(place)) = (class_of.get_mut(row), u32::try_from(place)) {
-            *of = place;
+        *of = match places.get(&key) {
+            Some(place) => *place,
+            None => {
+                let place = u32::try_from(classes.len()).unwrap_or(NO_CLASS);
+                classes.push(class(l, row, key, &classer, opacity, paper));
+                places.insert(key, place);
+                place
+            }
+        };
+        if classes.len() > MOST_CLASSES {
+            break;
         }
     }
-    let from_lonlat = Crs::LonLat.to(ds.coord_crs()).ok();
-    Ok(Ok(Judged { layer: l, kind, classes, class_of, from_lonlat, to_lonlat: ds.lonlat_conversion().ok() }))
+    Ok((classes, class_of))
 }
 
 /// The class `row` of a layer falls in (`key`), as its features are drawn.
-fn class(l: &Layer, kind: GeometryType, row: usize, key: Option<usize>, opacity: f32) -> Class {
-    let seen = |c: Rgba| c.with_alpha((f32::from(c.a()) * opacity).round().clamp(0.0, 255.0) as u8);
-    let (symbol, strokes, fills) = l.renderer.style_fills_for(&l.dataset, row);
+fn class(l: &Layer, row: usize, key: Option<usize>, classer: &Classer, opacity: f32, paper: Rgba) -> Class {
+    let kind = l.geometry_type();
+    let (symbol, strokes, fills) = l.renderer.style_fills_with(&l.dataset, row, classer);
+    let strokes = strokes.unwrap_or(&l.line_strokes);
+    let faded = |c: Rgba| c.with_alpha((f32::from(c.a()) * opacity).round().clamp(0.0, 255.0) as u8);
     let mut made = Class {
         label: label(&l.renderer, key),
-        color: None,
-        marks: Vec::new(),
-        fill: None,
-        patterned: false,
+        colors: Vec::new(),
+        patterns: Vec::new(),
+        unknown: None,
+        see_through: false,
         marker: symbol.marker,
         size: symbol.size,
         width: symbol.stroke_width,
-        rows: Vec::new(),
+        dash: None,
     };
-    let outline = |s: &Symbol| (s.stroke_width > 0.0).then_some(s.stroke);
+    let single = |color: Option<Rgba>, made: &mut Class| {
+        if let Some(color) = color.map(faded).filter(|c| c.a() > 0) {
+            made.see_through = color.a() < 255;
+            made.colors.push(over(color, paper));
+        }
+    };
     match kind {
+        GeometryType::Polyline if strokes.is_empty() => single(Some(symbol.stroke), &mut made),
         GeometryType::Polyline => {
-            let stack = strokes.unwrap_or(&l.line_strokes);
-            if stack.is_empty() {
-                made.marks.extend(outline(&symbol));
-                made.color = symbol.shown_colour(kind);
-            } else {
-                // The last stroke is the one on top.
-                made.marks.extend(stack.iter().map(|s| s.color.unwrap_or(symbol.stroke)));
-                made.color = made.marks.last().copied();
-                made.width = stack.iter().map(|s| s.width.unwrap_or(symbol.stroke_width)).fold(0.0, f32::max);
+            if strokes.iter().any(|s| s.markers.is_some() || s.arrow.is_some()) {
+                made.unknown = Some("marks or arrows are drawn along it");
+            } else if strokes.iter().any(|s| s.gradient.is_some()) {
+                made.unknown = Some("its colour changes along the line");
             }
+            stacked_strokes(&mut made, l, &symbol, strokes, &faded, paper);
         }
         GeometryType::Polygon => {
-            let stack = fills.unwrap_or(&l.fill_layers);
-            made.patterned = stack.iter().any(|f| !matches!(f.pattern, FillPattern::Solid));
-            let fill = stack.last().and_then(|f| f.color).unwrap_or(symbol.fill);
-            made.color = if fill.a() > 0 { Some(fill) } else { symbol.shown_colour(kind) };
-            // Between a pattern's lines what is under it shows.
-            made.fill = (!made.patterned && fill.a() > 0).then(|| seen(fill));
-            made.marks.extend((fill.a() > 0).then_some(fill));
-            made.marks.extend(strokes.unwrap_or(&l.line_strokes).iter().map(|s| s.color.unwrap_or(symbol.stroke)));
-            made.marks.extend(outline(&symbol));
+            let plain = [FillLayer::default()];
+            let fills = fills.unwrap_or(&l.fill_layers);
+            stacked_fills(&mut made, l, &symbol, if fills.is_empty() { &plain } else { fills }, &faded, paper);
+            if made.colors.is_empty() {
+                let color = strokes.last().map(|top| top.color.unwrap_or(symbol.stroke));
+                single(color.or((symbol.stroke_width > 0.0).then_some(symbol.stroke)), &mut made);
+            }
         }
+        _ if !strokes.is_empty() => made.unknown = Some("it is drawn as a stack of marks"),
         _ => {
-            made.color = symbol.shown_colour(kind);
-            if made.color.is_some() {
-                made.marks.push(symbol.fill);
-                made.marks.extend(outline(&symbol));
+            single(symbol.shown_colour(kind), &mut made);
+            if made.colors.is_empty() && symbol.draws(kind) {
+                made.unknown = Some("it is drawn as an image");
             }
         }
     }
-    made.color = made.color.map(seen).filter(|c| c.a() > 0);
-    made.marks = made.marks.iter().map(|c| seen(*c)).filter(|c| c.a() > 0).collect();
     made
 }
 
-/// A class's label as the legend gives it; `None` for a layer without classes.
-fn label(renderer: &Renderer, key: Option<usize>) -> Option<String> {
-    let key = key?;
-    match renderer {
-        Renderer::Unique { classes, class_labels, other_label, .. } => Some(match classes.get(key) {
-            Some((value, _)) => class_labels.get(value).cloned().unwrap_or_else(|| value.clone()),
-            None => other_label.clone().unwrap_or_else(|| OTHER_VALUES.to_string()),
-        }),
-        Renderer::Graduated { breaks, class_labels, min, .. } => class_labels.get(&key).cloned().or_else(|| {
-            let from = key.checked_sub(1).and_then(|k| breaks.get(k)).unwrap_or(min);
-            Some(rustgis_map::symbology::range_label(*from, *breaks.get(key)?))
-        }),
-        _ => None,
+/// A layer's strokes or fills in the order they are drawn: by their levels where it draws in those.
+fn in_order<T>(l: &Layer, stack: &[T], level: impl Fn(&T) -> Option<u8>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..stack.len()).collect();
+    if l.stroke_levels {
+        order.sort_by_key(|i| stack.get(*i).and_then(&level).map_or(*i, usize::from));
     }
+    order
+}
+
+/// The strokes of a line, the lowest first: what each looks like on those under it. One that is
+/// covered by a wider or equally wide one isn't seen.
+fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[LineStroke], faded: &dyn Fn(Rgba) -> Rgba, paper: Rgba) {
+    struct Seen {
+        color: Rgba,
+        width: f32,
+        /// It is drawn all along the line, and in its middle.
+        whole: bool,
+        /// Nothing under the line shows through it.
+        opaque: bool,
+    }
+    let mut seen: Vec<Seen> = Vec::new();
+    for s in in_order(l, strokes, |s| s.level).into_iter().filter_map(|i| strokes.get(i)) {
+        let (color, width) = (faded(s.color.unwrap_or(symbol.stroke)), s.width.unwrap_or(symbol.stroke_width));
+        if color.a() == 0 {
+            continue;
+        }
+        let whole = s.dash.is_none() && s.offset == 0.0;
+        let under = seen.iter().rev().find(|u| u.whole && u.width >= width && s.offset == 0.0);
+        let one = Seen {
+            color: over(color, under.map_or(paper, |u| u.color)),
+            width,
+            whole,
+            opaque: color.a() == 255 || under.is_some_and(|u| u.opaque),
+        };
+        if whole && color.a() == 255 {
+            seen.retain(|u| !u.whole || u.width > width);
+        }
+        seen.push(one);
+        made.dash = s.dash;
+    }
+    made.width = seen.iter().map(|s| s.width).fold(0.0, f32::max);
+    made.see_through = seen.iter().any(|s| !s.opaque);
+    made.colors = seen.into_iter().map(|s| s.color).collect();
+}
+
+/// The fills of a polygon, the lowest first: what each looks like on those under it. A plain one
+/// covers those under it, or colours them where it is see-through.
+fn stacked_fills(made: &mut Class, l: &Layer, symbol: &Symbol, fills: &[FillLayer], faded: &dyn Fn(Rgba) -> Rgba, paper: Rgba) {
+    let (mut ground, mut opaque) = (paper, false);
+    let mut seen: Vec<(Rgba, FillPattern)> = Vec::new();
+    for fill in in_order(l, fills, |f| f.level).into_iter().filter_map(|i| fills.get(i)) {
+        let color = faded(fill.color.unwrap_or(symbol.fill));
+        if color.a() == 0 {
+            continue;
+        }
+        if matches!(fill.pattern, FillPattern::Gradient { .. } | FillPattern::Shapeburst { .. }) {
+            made.unknown = Some("its fill changes colour from one place to another");
+        }
+        let look = over(color, ground);
+        if fill.pattern == FillPattern::Solid {
+            seen.retain(|(_, pattern)| color.a() < 255 && *pattern != FillPattern::Solid);
+            seen.iter_mut().for_each(|(under, _)| *under = over(color, *under));
+            (ground, opaque) = (look, opaque || color.a() == 255);
+        }
+        seen.push((look, fill.pattern));
+    }
+    made.see_through = !seen.is_empty() && !opaque;
+    (made.colors, made.patterns) = seen.into_iter().unzip();
+}
+
+/// A class's label as the legend gives it.
+fn label(renderer: &Renderer, key: Option<usize>) -> Option<String> {
+    let Renderer::Unique { classes, class_labels, other_label, .. } = renderer else { return None };
+    Some(match classes.get(key?) {
+        Some((value, _)) => class_labels.get(value).cloned().unwrap_or_else(|| value.clone()),
+        None => other_label.clone().unwrap_or_else(|| OTHER_VALUES.to_string()),
+    })
 }
 
 /// `color` drawn over the opaque `under`.
@@ -460,151 +495,299 @@ fn over(color: Rgba, under: Rgba) -> Rgba {
     under.lerp(color.with_alpha(255), f64::from(color.a()) / 255.0)
 }
 
-/// What `of` gives two colours in each colour vision asked for, and the least of them.
-fn by_vision(vision: &[ColorVision], of: impl Fn(ColorVision) -> f64) -> (Value, ColorVision, f64) {
-    let mut all = serde_json::Map::new();
-    let mut worst = (ColorVision::Normal, f64::INFINITY);
-    for v in vision {
-        let value = of(*v);
-        all.insert(v.code().into(), json!(tenth(value)));
-        if value < worst.1 {
-            worst = (*v, value);
-        }
-    }
-    (Value::Object(all), worst.0, worst.1)
-}
-
 /// Rounded down to a tenth, so a value just under what is needed doesn't read as enough.
 fn tenth(v: f64) -> f64 {
     (v * 10.0).floor() / 10.0
 }
 
-/// The classes of a Unique Values layer that look alike. It gives why they weren't compared, or
-/// only roughly.
-fn alike(job: &Job, j: &Judged, below: &[Item], paper: Rgba, out: &mut Found) -> Result<Option<&'static str>, String> {
-    if !matches!(j.layer.renderer, Renderer::Unique { .. }) {
-        return Ok(None);
-    }
-    if j.classes.len() > MOST_CLASSES {
-        return Ok(Some("it has more than 500 classes"));
-    }
-    let see_through = j.classes.iter().any(|c| c.color.is_some_and(|c| c.a() < 255));
-    if see_through && below.iter().any(|i| matches!(i, Item::Unknown(_))) {
-        return Ok(Some("it is see-through, over an image, tiles or a layer whose colours are not known"));
-    }
-    let areas = |i: &Item| matches!(i, Item::Judged(u) if u.classes.iter().any(|c| c.fill.is_some() || c.patterned));
-    let roughly = (see_through && below.iter().any(areas))
-        .then_some("it is see-through: its classes were compared as they look on the basemap, not on the areas under them");
+/// The pairs of classes that look alike.
+fn alike(job: &Job, l: &Layer, classes: &[Class]) -> Result<Vec<Pair>, String> {
     let mut pairs = Vec::new();
-    for (a, first) in j.classes.iter().enumerate() {
+    for (a, first) in classes.iter().enumerate().filter(|(_, c)| c.unknown.is_none()) {
         progress::check().map_err(|e| e.to_string())?;
-        for (b, second) in j.classes.iter().enumerate().skip(a + 1) {
-            let (Some(one), Some(two)) = (first.color, second.color) else { continue };
-            if told_apart(j.kind, first, second) {
+        for (b, second) in classes.iter().enumerate().skip(a + 1).filter(|(_, c)| c.unknown.is_none()) {
+            if first.colors.is_empty() || second.colors.is_empty() || told_apart(l, first, second) {
                 continue;
             }
-            let (one, two) = (over(one, paper), over(two, paper));
-            if apart(job, one, two).2 < ALIKE {
-                pairs.push((a, b, one, two));
+            let value = job.vision.iter().map(|v| apart(*v, first, second)).fold(f64::INFINITY, f64::min);
+            if value < ALIKE {
+                pairs.push(Pair { a, b, value, touching: None });
             }
         }
     }
-    let touching = if j.kind == GeometryType::Polygon { touching(j, pairs.iter().map(|p| (p.0, p.1)).collect())? } else { HashSet::new() };
-    for (a, b, one, two) in pairs {
-        let (all, vision, value) = apart(job, one, two);
-        let (Some(first), Some(second)) = (j.classes.get(a), j.classes.get(b)) else { continue };
-        let touch = touching.contains(&(a, b));
-        let mut row = json!({
-            "check": "alike", "layer": j.layer.name, "layerId": j.layer.id, "class": first.label, "color": one.hex(),
-            "other": {"layer": j.layer.name, "layerId": j.layer.id, "class": second.label, "color": two.hex()},
-            "value": tenth(value), "needed": ALIKE, "vision": vision.code(), "byVision": all,
-            "advice": match j.kind {
-                GeometryType::Polygon => "make one of them clearly lighter or darker, or give it a pattern",
-                GeometryType::Polyline => "make one of them clearly lighter or darker, or at least twice as wide",
-                _ => "make one of them clearly lighter or darker, or give it another marker",
-            },
-        });
-        if j.kind == GeometryType::Polygon {
-            row["touching"] = json!(touch);
-        }
-        out.push(Problem { check: "alike", touching: touch, share: value / ALIKE, row });
-    }
-    Ok(roughly)
+    Ok(pairs)
 }
 
-/// How far apart two colours are in each colour vision asked for, and in the worst of them.
-fn apart(job: &Job, one: Rgba, two: Rgba) -> (Value, ColorVision, f64) {
-    by_vision(&job.vision, |v| v.simulate(one).distance(v.simulate(two)))
+/// How far apart the colours of two classes are in a colour vision. Those with as many strokes or
+/// fills as each other are as far apart as the two that differ most, others as their top ones.
+fn apart(vision: ColorVision, a: &Class, b: &Class) -> f64 {
+    let seen = |(one, two): (&Rgba, &Rgba)| vision.simulate(*one).distance(vision.simulate(*two));
+    if a.colors.len() == b.colors.len() {
+        a.colors.iter().zip(&b.colors).map(seen).fold(0.0, f64::max)
+    } else {
+        a.colors.last().zip(b.colors.last()).map_or(f64::INFINITY, seen)
+    }
 }
 
 /// Whether two classes differ in something other than their colour.
-fn told_apart(kind: GeometryType, a: &Class, b: &Class) -> bool {
-    // One of no width or size isn't seen, so it doesn't differ in it.
-    let times = |a: f32, b: f32, most: f32| a.min(b) > 0.0 && a.max(b) >= a.min(b) * most;
-    match kind {
-        GeometryType::Polygon => a.patterned || b.patterned,
-        GeometryType::Polyline => times(a.width, b.width, OTHER_WIDTH),
-        _ => a.marker != b.marker || times(a.size, b.size, OTHER_SIZE),
+fn told_apart(l: &Layer, a: &Class, b: &Class) -> bool {
+    // A size or width by a field or an expression is another for each feature.
+    let sized = l.size_by.is_some() || l.symbol_by.size.is_some() || l.symbol_by.stroke_width.is_some();
+    match l.geometry_type() {
+        GeometryType::Polygon => {
+            a.patterns.len() != b.patterns.len() || a.patterns.iter().zip(&b.patterns).any(|(a, b)| other_pattern(a, b))
+        }
+        GeometryType::Polyline => a.dash.is_some() != b.dash.is_some() || (!sized && times(a.width, b.width, OTHER_WIDTH)),
+        _ => a.marker != b.marker || (!sized && times(a.size, b.size, OTHER_SIZE)),
     }
 }
 
-/// Which of the `pairs` of classes have polygons that share a boundary or overlap.
-fn touching(j: &Judged, pairs: HashSet<(usize, usize)>) -> Result<HashSet<(usize, usize)>, String> {
-    let mut found = HashSet::new();
-    let ds = &j.layer.dataset;
-    let mut with: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (a, b) in &pairs {
-        with.entry(*a).or_default().push(*b);
+/// Whether one is `most` times the other. One of no width or size isn't seen, so it doesn't differ
+/// in it.
+fn times(a: f32, b: f32, most: f32) -> bool {
+    a.min(b) > 0.0 && a.max(b) >= a.min(b) * most
+}
+
+/// Whether two fills are told apart by their patterns, whatever their colours.
+fn other_pattern(a: &FillPattern, b: &FillPattern) -> bool {
+    match (a, b) {
+        (FillPattern::Solid, FillPattern::Solid) => false,
+        (
+            FillPattern::Hatch { angle, spacing, width, .. },
+            FillPattern::Hatch { angle: other_angle, spacing: other_spacing, width: other_width, .. },
+        ) => {
+            // A line at 0 degrees is one at 180.
+            let turned = (angle - other_angle).rem_euclid(180.0);
+            turned.min(180.0 - turned) >= OTHER_ANGLE
+                || times(*spacing, *other_spacing, OTHER_SIZE)
+                || times(*width, *other_width, OTHER_WIDTH)
+        }
+        (
+            FillPattern::Dots { marker, size, spacing, .. },
+            FillPattern::Dots { marker: other_marker, size: other_size, spacing: other_spacing, .. },
+        ) => {
+            marker != other_marker
+                || times(*size, *other_size, OTHER_SIZE)
+                || spacing.iter().zip(other_spacing).any(|(a, b)| times(*a, *b, OTHER_SIZE))
+        }
+        _ => true,
     }
-    for (a, others) in with {
-        let Some(first) = j.classes.get(a) else { continue };
-        for row in &first.rows {
+}
+
+/// A pair as it is listed.
+fn problem(job: &Job, l: &Layer, classes: &[Class], p: &Pair) -> Option<Value> {
+    let (first, second) = (classes.get(p.a)?, classes.get(p.b)?);
+    let each: Vec<(ColorVision, f64)> = job.vision.iter().map(|v| (*v, apart(*v, first, second))).collect();
+    let worst = each.iter().min_by(|a, b| a.1.total_cmp(&b.1))?.0;
+    let by_vision: serde_json::Map<String, Value> = each.iter().map(|(v, value)| (v.code().to_string(), json!(tenth(*value)))).collect();
+    let kind = l.geometry_type();
+    let mut row = json!({
+        "check": "alike", "layer": l.name, "layerId": l.id, "class": first.label, "color": first.colors.last()?.hex(),
+        "other": {"class": second.label, "color": second.colors.last()?.hex()},
+        "value": tenth(p.value), "needed": ALIKE, "vision": worst.code(), "byVision": by_vision,
+        "advice": match kind {
+            GeometryType::Polygon => "make one of them clearly lighter or darker, or give it another pattern",
+            GeometryType::Polyline => "make one of them clearly lighter or darker, or at least twice as wide",
+            _ => "make one of them clearly lighter or darker, or give it another marker",
+        },
+    });
+    if let (GeometryType::Polygon, Some(row)) = (kind, row.as_object_mut()) {
+        row.insert("touching".into(), json!(p.touching));
+    }
+    Some(row)
+}
+
+/// Why a search ended early.
+enum Stop {
+    /// By Cancel.
+    Cancelled(String),
+    /// It took as many steps, or found as many edges, as it may.
+    Spent,
+}
+
+/// The steps left of a search ([`MOST_STEPS`]), which also looks at Cancel.
+struct Steps {
+    left: u64,
+    since: usize,
+}
+
+impl Steps {
+    fn take(&mut self) -> Result<(), Stop> {
+        self.left = self.left.checked_sub(1).ok_or(Stop::Spent)?;
+        self.since += 1;
+        if self.since >= LOOK_EVERY {
+            self.since = 0;
+            progress::check().map_err(|e| Stop::Cancelled(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// A polygon to look at: its box, a little larger, its row and its class.
+struct Area {
+    at: Extent,
+    row: usize,
+    class: usize,
+}
+
+/// Finds which of the `pairs` have polygons that share a boundary or overlap. It gives false when it
+/// could not look at all of them, and then the pairs it didn't find stay unknown.
+fn touching(l: &Layer, class_of: &[u32], pairs: &mut [Pair]) -> Result<bool, String> {
+    let ds = &l.dataset;
+    let wanted: HashSet<usize> = pairs.iter().flat_map(|p| [p.a, p.b]).collect();
+    let mut left: HashMap<(usize, usize), usize> = pairs.iter().enumerate().map(|(at, p)| ((p.a, p.b), at)).collect();
+    let (mut areas, mut all) = (Vec::new(), true);
+    for (row, class) in class_of.iter().enumerate() {
+        if row.is_multiple_of(LOOK_EVERY) {
             progress::check().map_err(|e| e.to_string())?;
-            if others.iter().all(|b| found.contains(&(a, *b))) {
-                break;
-            }
-            let Some(g) = ds.features.row(*row).and_then(|r| r.geometry()) else { continue };
-            for near in j.layer.rows_touching(&g.extent()) {
-                let Some(b) = j.class_at(near).filter(|b| others.contains(b) && !found.contains(&(a, *b))) else { continue };
-                if ds.features.row(near).and_then(|r| r.geometry()).is_some_and(|n| meet(&g, &n)) {
-                    found.insert((a, b));
+        }
+        let Some(class) = usize::try_from(*class).ok().filter(|c| wanted.contains(c)) else { continue };
+        if areas.len() == MOST_AREAS {
+            all = false;
+            break;
+        }
+        let Some(mut at) = ds.features.row(row).and_then(|r| r.geometry()).map(|g| g.extent()).filter(|e| !e.is_empty()) else { continue };
+        let near = nearly(&at);
+        at.expand(Coord::new(at.min_x - near, at.min_y - near));
+        at.expand(Coord::new(at.max_x + near, at.max_y + near));
+        areas.push(Area { at, row, class });
+    }
+    // Sorted in one go, without a look at Cancel: at most a few tenths of a second.
+    areas.sort_unstable_by(|a, b| a.at.min_x.total_cmp(&b.at.min_x));
+    let mut steps = Steps { left: MOST_STEPS, since: 0 };
+    let mut search = || -> Result<(), Stop> {
+        progress::begin(areas.len());
+        for (i, one) in areas.iter().enumerate() {
+            progress::step(1).map_err(|e| Stop::Cancelled(e.to_string()))?;
+            // Those further on start to the right of it.
+            for two in areas.iter().skip(i + 1).take_while(|two| two.at.min_x <= one.at.max_x) {
+                steps.take()?;
+                let key = (one.class.min(two.class), one.class.max(two.class));
+                if two.at.min_y > one.at.max_y || one.at.min_y > two.at.max_y || !left.contains_key(&key) {
+                    continue;
+                }
+                let shape = |a: &Area| ds.features.row(a.row).and_then(|r| r.geometry());
+                let (Some(g), Some(h)) = (shape(one), shape(two)) else { continue };
+                if meet(&g, &h, &mut steps)?
+                    && let Some(pair) = left.remove(&key).and_then(|at| pairs.get_mut(at))
+                {
+                    pair.touching = Some(true);
+                    if left.is_empty() {
+                        return Ok(());
+                    }
                 }
             }
         }
+        Ok(())
+    };
+    match search() {
+        Err(Stop::Cancelled(why)) => return Err(why),
+        Err(Stop::Spent) => all = false,
+        Ok(()) => {}
     }
-    Ok(found)
+    let unknown = pairs.iter_mut().filter(|p| p.touching.is_none());
+    if all {
+        unknown.for_each(|p| p.touching = Some(false));
+        return Ok(true);
+    }
+    Ok(unknown.count() == 0)
+}
+
+/// What rounding leaves between two copies of an edge of a shape in this box: a millionth of it.
+fn nearly(e: &Extent) -> f64 {
+    e.width().max(e.height()) * 1e-6
 }
 
 /// Whether two polygons share a part of their boundaries, a corner, or an area. Neighbours are
 /// often drawn from the same corners, but not always: a corner on the other's edge counts too.
-fn meet(a: &Geometry, b: &Geometry) -> bool {
-    let (one, two) = (a.extent(), b.extent());
-    if !one.intersects(&two) {
-        return false;
+fn meet(a: &Geometry, b: &Geometry, steps: &mut Steps) -> Result<bool, Stop> {
+    let near = nearly(&a.extent()).max(nearly(&b.extent()));
+    let (one, two) = (edges_in(a, &b.extent(), near, steps)?, edges_in(b, &a.extent(), near, steps)?);
+    // Both from left to right: each is compared with those of the other that start within it.
+    let (mut i, mut j) = (0, 0);
+    while let (Some(e), Some(o)) = (one.get(i), two.get(j)) {
+        let (edge, others) = if e.left() <= o.left() {
+            i += 1;
+            (e, two.get(j..))
+        } else {
+            j += 1;
+            (o, one.get(i..))
+        };
+        for other in others.unwrap_or_default().iter().take_while(|x| x.left() <= edge.right() + near) {
+            steps.take()?;
+            if edge.joins(other, near) {
+                return Ok(true);
+            }
+        }
     }
-    // A millionth of their size: what rounding leaves between two copies of an edge.
-    let near = one.width().max(one.height()).max(two.width()).max(two.height()) * 1e-6;
-    let within = |g: &Geometry, reach: &Extent| -> Vec<(Coord, Coord)> {
-        edges(g).filter(|(p, q)| reach.intersects(&Extent::from_points(*p, *q))).collect()
-    };
-    let on = |of: &Geometry, other: &Geometry, reach: Extent| {
-        let edges = within(other, &reach);
-        corners(of)
-            .filter(|c| c.x >= reach.min_x - near && c.x <= reach.max_x + near && c.y >= reach.min_y - near && c.y <= reach.max_y + near)
-            .any(|c| edges.iter().any(|(p, q)| off(c, *p, *q) <= near) || holds(other, c))
-    };
-    let reach = |e: &Extent| {
-        let mut e = *e;
-        e.expand(Coord::new(e.min_x - near, e.min_y - near));
-        e.expand(Coord::new(e.max_x + near, e.max_y + near));
-        e
-    };
-    // Two that cross have an area in common, though no corner of one need be in the other.
-    let crossed = || {
-        let others = within(b, &one);
-        within(a, &two).iter().any(|e| others.iter().any(|o| cross(*e, *o)))
-    };
-    on(a, b, reach(&one)) || on(b, a, reach(&two)) || crossed()
+    // Without edges that meet, a part of one is in the other as a whole or not at all.
+    Ok(part_in(a, b, steps)? || part_in(b, a, steps)?)
+}
+
+/// An edge of a polygon.
+#[derive(Clone, Copy)]
+struct Edge(Coord, Coord);
+
+impl Edge {
+    fn left(&self) -> f64 {
+        self.0.x.min(self.1.x)
+    }
+
+    fn right(&self) -> f64 {
+        self.0.x.max(self.1.x)
+    }
+
+    /// Whether two edges cross, or an end of one is on the other.
+    fn joins(&self, other: &Edge, near: f64) -> bool {
+        let (low, high) = (self.0.y.min(self.1.y), self.0.y.max(self.1.y));
+        if other.0.y.max(other.1.y) < low - near || other.0.y.min(other.1.y) > high + near {
+            return false;
+        }
+        cross((self.0, self.1), (other.0, other.1))
+            || [self.0, self.1].iter().any(|c| off(*c, other.0, other.1) <= near)
+            || [other.0, other.1].iter().any(|c| off(*c, self.0, self.1) <= near)
+    }
+}
+
+/// The edges of `g` that reach into a box, from left to right.
+fn edges_in(g: &Geometry, within: &Extent, near: f64, steps: &mut Steps) -> Result<Vec<Edge>, Stop> {
+    let mut found = Vec::new();
+    for ring in parts(g).iter().flatten() {
+        for pair in ring.windows(2) {
+            steps.take()?;
+            let [a, b] = pair else { continue };
+            let beside = a.x.max(b.x) < within.min_x - near || a.x.min(b.x) > within.max_x + near;
+            let past = a.y.max(b.y) < within.min_y - near || a.y.min(b.y) > within.max_y + near;
+            if beside || past {
+                continue;
+            }
+            if found.len() == MOST_EDGES {
+                return Err(Stop::Spent);
+            }
+            found.push(Edge(*a, *b));
+        }
+    }
+    found.sort_unstable_by(|a, b| a.left().total_cmp(&b.left()));
+    Ok(found)
+}
+
+/// Whether the first corner of a part of `a` is in `b`.
+fn part_in(a: &Geometry, b: &Geometry, steps: &mut Steps) -> Result<bool, Stop> {
+    for corner in parts(a).iter().filter_map(|rings| rings.first()?.first()) {
+        for rings in parts(b) {
+            for _ in 0..rings.iter().map(Vec::len).sum() {
+                steps.take()?;
+            }
+            if polygon_contains(rings, *corner) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn parts(g: &Geometry) -> &[Vec<Vec<Coord>>] {
+    if let Geometry::Polygon(parts) = g { parts } else { &[] }
 }
 
 /// Whether two edges cross inside both of them.
@@ -613,139 +796,10 @@ fn cross((a, b): (Coord, Coord), (c, d): (Coord, Coord)) -> bool {
     side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
 }
 
-fn rings(g: &Geometry) -> impl Iterator<Item = &Vec<Coord>> {
-    let parts: &[Vec<Vec<Coord>>] = if let Geometry::Polygon(p) = g { p } else { &[] };
-    parts.iter().flatten()
-}
-
-fn corners(g: &Geometry) -> impl Iterator<Item = Coord> {
-    rings(g).flatten().copied()
-}
-
-fn edges(g: &Geometry) -> impl Iterator<Item = (Coord, Coord)> {
-    rings(g).flat_map(|r| r.windows(2)).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None })
-}
-
-fn holds(g: &Geometry, c: Coord) -> bool {
-    matches!(g, Geometry::Polygon(parts) if parts.iter().any(|rings| polygon_contains(rings, c)))
-}
-
 /// How far `c` is from the edge from `p` to `q`.
 fn off(c: Coord, p: Coord, q: Coord) -> f64 {
     let (dx, dy) = (q.x - p.x, q.y - p.y);
     let long = dx * dx + dy * dy;
     let t = if long > 0.0 { (((c.x - p.x) * dx + (c.y - p.y) * dy) / long).clamp(0.0, 1.0) } else { 0.0 };
     (c.x - p.x - t * dx).hypot(c.y - p.y - t * dy)
-}
-
-/// The classes of a layer that don't stand out from what is under them. Gives how many features
-/// were looked up, and how many of those lie on colours that aren't known.
-fn contrast(job: &Job, j: &Judged, items: &[Item], at: usize, paper: Rgba, out: &mut Found) -> Result<(usize, usize), String> {
-    let (mut looked, mut unknown) = (0, 0);
-    let check = if j.kind == GeometryType::Polygon { "area" } else { "contrast" };
-    let Some(to) = &j.to_lonlat else { return Ok((0, 0)) };
-    for class in j.classes.iter().filter(|c| c.color.is_some() && !c.marks.is_empty()) {
-        // What each feature lies on, by what is on top there and its colour.
-        let mut on: BTreeMap<(Under, [u8; 4]), usize> = BTreeMap::new();
-        let before = looked;
-        for row in class.rows.iter().step_by(class.rows.len().div_ceil(MOST_PLACES).max(1)) {
-            progress::check().map_err(|e| e.to_string())?;
-            let place = j.layer.dataset.features.row(*row).and_then(|r| r.geometry()).and_then(|g| place(&g)).and_then(|c| to.point(c));
-            let Some(place) = place else { continue };
-            looked += 1;
-            match under(items, at, place, paper) {
-                Some((what, color)) => *on.entry((what, color.0)).or_default() += 1,
-                None => unknown += 1,
-            }
-        }
-        for ((what, color), features) in on {
-            let beneath = Rgba(color);
-            let ratio = |v: ColorVision| {
-                let seen = class.marks.iter().map(|m| v.simulate(over(*m, beneath)).contrast(v.simulate(beneath)));
-                seen.fold(1.0, f64::max)
-            };
-            let (all, vision, value) = by_vision(&job.vision, ratio);
-            if value >= CONTRAST {
-                continue;
-            }
-            let (layer, id, name) = match what {
-                Under::Basemap => (None, None, None),
-                Under::Class(i, c) => match items.get(i) {
-                    Some(Item::Judged(u)) => {
-                        (Some(u.layer.name.as_str()), Some(u.layer.id), u.classes.get(c).and_then(|c| c.label.clone()))
-                    }
-                    _ => (None, None, None),
-                },
-            };
-            out.push(Problem {
-                check,
-                touching: false,
-                share: value / CONTRAST,
-                row: json!({
-                    "check": check, "layer": j.layer.name, "layerId": j.layer.id, "class": class.label,
-                    "color": class.color.map(|c| over(c, beneath).hex()),
-                    "other": {"layer": layer, "layerId": id, "class": name, "color": beneath.hex()},
-                    "value": tenth(value), "needed": CONTRAST, "vision": vision.code(), "byVision": all,
-                    "features": features, "lookedUp": looked - before, "classFeatures": class.rows.len(),
-                    "advice": match j.kind {
-                        GeometryType::Polygon => "give it an outline that stands out, or a darker or lighter fill",
-                        GeometryType::Polyline => "make it darker or lighter, or put a wider line of another colour under it",
-                        _ => "make it darker or lighter, or give it an outline that stands out",
-                    },
-                }),
-            });
-        }
-    }
-    Ok((looked, unknown))
-}
-
-/// A place a feature is at: the middle vertex of a line, a point inside a polygon.
-fn place(g: &Geometry) -> Option<Coord> {
-    rustgis_analysis::point_inside(g).filter(|c| c.is_finite())
-}
-
-/// What is drawn under item `at` at a place (longitude/latitude): what is on top there, and the
-/// colour everything under it makes. `None` where that isn't known.
-fn under(items: &[Item], at: usize, place: Coord, paper: Rgba) -> Option<(Under, Rgba)> {
-    let mut top = None;
-    let mut fills: Vec<Rgba> = Vec::new();
-    for (i, item) in items.iter().enumerate().skip(at + 1) {
-        match item {
-            Item::Unknown(None) => return None,
-            Item::Unknown(Some(e)) if e.contains(place) => return None,
-            Item::Judged(j) if j.kind == GeometryType::Polygon => {
-                if j.may_miss(place) {
-                    return None;
-                }
-                let Some(own) = j.from_lonlat.as_ref()?.point(place) else { continue };
-                // The last row is drawn on top.
-                let rows = j.layer.rows_touching(&Extent::from_points(own, own));
-                for row in rows.into_iter().rev() {
-                    let Some(c) = j.class_at(row) else { continue };
-                    let Some(class) = j.classes.get(c).filter(|c| c.fill.is_some() || c.patterned) else { continue };
-                    if !row_holds(&j.layer.dataset, row, own) {
-                        continue;
-                    }
-                    // Under a pattern lies one colour here and another there.
-                    let fill = class.fill?;
-                    top.get_or_insert(Under::Class(i, c));
-                    fills.push(fill);
-                    if fill.a() == 255 {
-                        return Some((top?, blended(&fills, paper)));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Some((top.unwrap_or(Under::Basemap), blended(&fills, paper)))
-}
-
-fn row_holds(ds: &Dataset, row: usize, c: Coord) -> bool {
-    ds.features.row(row).and_then(|r| r.geometry()).is_some_and(|g| holds(&g, c))
-}
-
-/// The colour `fills`, the topmost first, make over `paper`.
-fn blended(fills: &[Rgba], paper: Rgba) -> Rgba {
-    fills.iter().rev().fold(paper, |under, fill| over(*fill, under))
 }

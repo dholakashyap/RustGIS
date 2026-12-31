@@ -306,6 +306,7 @@ impl Session {
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "map.checkColors"
                 | "analysis.route"
                 | "analysis.simulate"
                 | "style.apply"
