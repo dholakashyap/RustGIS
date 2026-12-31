@@ -1148,9 +1148,12 @@ value, and coordinates that aren't finite numbers, are left out and said, as for
 Interpolation. It adds **two separate Float32 GeoTIFF layers**: the prediction, named by
 `output`, and `<output>_variance`.
 
-**Clip** (`clip`) keeps the parts of `input` inside the `clip` polygons. It gives one notice with
-the count of output polygon features whose total area is less than one millionth (`1e-6`) of
-their input feature's area, measured in the overlay plane. These may be slivers along the clip
+**Clip** (`clip`) keeps the parts of `input` inside the `clip` polygons. In the Tools pane,
+choose the polygon layer in **Clip Features** before running. The input stays visible in the
+map after the clip. Hide it in the Layers pane to inspect the result on its own.
+
+Clip gives one notice with the count of output polygon features whose total area is less than
+one millionth (`1e-6`) of their input feature's area, measured in the overlay plane. These may be slivers along the clip
 boundary; they are kept unchanged. Check these features before using the result as a map series
 index, where a tiny sliver can make an apparently empty page. A genuine small piece of a very
 large input can also trigger this notice. Pieces at or above the ratio give no sliver notice,
@@ -2457,6 +2460,14 @@ needs different list syntax, and check the tool's own help for what a weight fie
   (`Flow streams`, `Flow basins`). A name a layer or table already has gets a number
   (`Contours 2`), and a name you typed that gets one is said in the messages. From the command
   line it is the same `output` key: `"params":{"input":"dem","output":"Slope 30 m"}`.
+- RustGIS refuses tools that write an output folder because it can't keep the files
+  inside it. Run those tools directly in GeoLibre on your computer. Set `--output_dir`
+  (`--output_directory` for LiDAR tools such as **Select Tiles By Polygon**) to the folder you want.
+  For example, **Raster to XYZ Tiles** and **Split By Attributes** can run as
+  `geolibre raster_to_tiles --input=dem.tif --output_dir=tiles --min_zoom=3 --max_zoom=4`
+  and `geolibre split_by_attributes --input=features.geojson --fields=group --output_dir=groups`
+  (where `group` is a field in the input). For a single tile archive, use RustGIS's built-in
+  **Raster to PMTiles** (`rasterToPmtiles`).
 - Each run is a separate `geolibre` process, so a tool that fails can't take RustGIS down.
 - From the command line: `gp.run={"tool":"geolibre:slope","params":{"input":"dem"}}`;
   `gp.tools` lists every tool's parameters, `gp.geolibre` shows the runner in use and
@@ -3144,7 +3155,7 @@ commands described here aren't on the tab or part of the extension, and run whet
   Each output cell is taken back through the fit, after reprojection, to the image and sampled there
   with `nearest`, `bilinear` (the default) or `cubic`; cells that fall outside the image are no
   data, or see-through for a colour image, which gains an alpha band for it (a grey byte image
-  becomes grey with alpha; alpha is 0–255 in every pixel type). An image warped into a geographic
+  becomes grey with alpha, and the added band uses 0–255). An image warped into a geographic
   `crs` gets square cells in degrees, and one that would span more than 180° of longitude is
   refused: give a projected `crs`. The cell is about the source pixel's size on the ground unless
   `cellSize` (output units) says otherwise. Without `cellSize`, a warped picture past this computer's
@@ -3152,9 +3163,15 @@ commands described here aren't on the tab or part of the extension, and run whet
   is refused. The limit follows the free memory, counting a warp still under way, so a second warp may
   come out coarser than it would alone, or be refused. The result replaces the layer's raster, or
   becomes a new layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
-  file (`cog: false` writes a plain GeoTIFF instead). On a fitted scan, `name` with `path` makes the layer from the
-  scan's file and writes that file in one step, leaving the scan as it is. A `path` can't be a file the session reads:
-  the layer's own file, another layer's or table's source, or the open project.
+  file. If the cloud-optimised writer would leave out bands, the command stops before writing.
+  Use `"cog": false` for a plain GeoTIFF with every band. A `UInt16` grey image with alpha is written
+  as `Float32` in that file, with alpha divided by 65535 to preserve opacity. A byte image can
+  need floats too, for example when a turn leaves empty corners with no no-data marker. The
+  all-band writer reports that type change and [any change of alpha scale](loss-codes.md#changed.alpha-scale).
+  On a fitted scan,
+  `name` with `path` makes the layer from the scan's file and writes the result in one step,
+  leaving the scan as it is. A `path` can't be the layer's own file, another layer's or table's
+  source, or the open project.
   A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.
@@ -3163,7 +3180,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   attribute table (which stays open and comes back when the section is left; a table in its own window stays there):
   **Add Row** adds a row (its box switches the point in use or out, a point out is left out of every fit), and each row is the
   column and row in the raster's file and the longitude and latitude, in WGS 84 whatever the map uses, where it
-  belongs. A point is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
+  belongs. **Undo Points** and **Redo Points**, beside **Add Row**, take back and bring back the last change of the table, up
+  to 50 steps each way (and up to 8 MB of what they hold: a note under the buttons says when older ones were let go): removing,
+  adding or picking a row, a mark dragged, points loaded, Convert Points, and what was typed in a cell as one. They
+  are the table's own, the project's Undo is not changed by them, and moving the points to another layer ends them. **Keep
+  Numbers** ends them too (the earlier steps' numbers were read in the other system). A transformation chosen on its own is not
+  undone with the rows; a load or Convert Points brings back the transformation and the system it changed, and Undo or Redo
+  refuses to bring back points of a projected system under *Shift and scale only*, which takes degrees. A point
+  is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
   (another value is refused), and more than 1000 points are refused, with or without `transform`. The
   **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;
   any other warps it). Applying on a scan laid over the view (a picture with no place of its own, from a
@@ -3234,7 +3258,12 @@ commands described here aren't on the tab or part of the extension, and run whet
   Data Source relinks it, keeping the fit.
   The pane fits the points by itself with the chosen transformation, once they, the transformation, the points' system and the scan have
   stayed as they are for a moment (so typing a cell makes one fit), and shows the RMSE and each point's residual and
-  leave-one-out error (the browser leaves the leave-one-out error to **Compare All**); it asks for no fit while fewer points are switched on than the transformation needs, a cell isn't a number yet or
+  leave-one-out error (the browser leaves the leave-one-out error to **Compare All**); in the table each point of the fit has its offset
+  in the file's pixels along the columns and rows (*dX*, *dY*), the length of it (*Residual*, with a bar as long as the
+  furthest point's) and the error of the fit made without it (*Without*); the furthest point is in the warning colour,
+  and a dash is a point the fit can't place (or whose error without it isn't known). As the dock narrows *Without* goes first,
+  then *dX* and *dY*, then the bar. A click on a row selects its row, as a click on its mark does, and a click on a mark
+  brings its row into view in the table. The pane asks for no fit while fewer points are switched on than the transformation needs, a cell isn't a number yet or
   there are more than 1000 points, and says why. A spline of more than 250 points isn't fitted by
   itself: use **Compare All** or Apply. A fit stopped with Cancel waits for a point, the layer or the points' system to change
   (not for another transformation) and says so. **Compare All** shows the RMSE and leave-one-out

@@ -3473,6 +3473,7 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "rgismpk",
                         "rgislyr",
                         "rgislayout",
+                        "rgissetup",
                     ]
                     .iter()
                     // SRTM height tiles and DTED.
@@ -4104,6 +4105,8 @@ impl GpForm {
         let external = rustgis_engine::analysis::is_external(spec);
         for p in spec.params {
             let v = match p.kind {
+                // Picking the active polygon for both Clip fields can reproduce the input.
+                ParamKind::PolygonLayer if spec.id == "clip" && p.name == "clip" => None,
                 ParamKind::Layer
                 | ParamKind::PolygonLayer
                 | ParamKind::PointLayer
@@ -4790,6 +4793,19 @@ fn tool_form_number(tool: &str, name: &str, text: &str) -> Value {
 fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
+    // Explain the same refusal as the runner in the interface language, before starting a job.
+    if let Some((tool, flag)) = rustgis_engine::cmd::gp::geolibre_output_folder(spec) {
+        let mut lines = vec![tl!("RustGIS can't keep output folders.").to_string()];
+        if tool == "raster_to_tiles" {
+            lines.push(crate::i18n::fmt("For a single tile archive, use {tool}.", &[("tool", tl_raw!("Raster to PMTiles"))]));
+        }
+        lines.push(crate::i18n::fmt(
+            "To save separate files, run `geolibre {tool}` with `--{flag}` in a terminal on your computer.",
+            &[("tool", tool), ("flag", flag)],
+        ));
+        app.gp.last = Some((false, lines));
+        return;
+    }
     let mut params = serde_json::Map::new();
     // The tools of a suite or a plugin read their inputs as text; a plugin's is handed
     // every parameter, so it gets only those it declares.
@@ -5364,7 +5380,9 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             Some(opts) => {
                 let choice = matches!(p.kind, ParamKind::Choice(_));
                 let shown = |v: &str| {
-                    if v.is_empty() {
+                    if v.is_empty() && spec.id == "clip" && p.name == "clip" {
+                        tl!("Choose a polygon layer").to_string()
+                    } else if v.is_empty() {
                         "—".to_string()
                     } else if choice {
                         tl!(v).to_string()
@@ -5474,7 +5492,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
         #[cfg(target_arch = "wasm32")]
         let idle = idle && app.gp.worker.is_none();
-        if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
+        let needs_clip_mask = spec.id == "clip" && app.gp.values.get("clip").is_none_or(|name| name.trim().is_empty());
+        if crate::widgets::primary_button(ui, tl!("Run"), idle && !needs_clip_mask, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -12735,6 +12754,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn clip_requires_an_explicit_mask_in_the_tool_form() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.select", json!({"layer": "Countries"})).unwrap();
+        app.run("ui.gp.open", json!({"tool": "clip"})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 550.0)).build_ui_state(
+            move |ui, app| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let tokens = Tokens::get(ui.ctx());
+                geoprocessing(app, ui, &tokens);
+            },
+            app,
+        );
+        h.run();
+        assert_eq!(h.state().gp.values.get("input").map(String::as_str), Some("Countries"));
+        assert!(h.get_by_role_and_label(Role::Button, "Run").accesskit_node().is_disabled());
+        h.get_by_role_and_label(Role::ComboBox, "Clip Features").click();
+        h.run();
+        h.get_by_label("Lakes").click();
+        h.run();
+        assert_eq!(h.state().gp.values.get("clip").map(String::as_str), Some("Lakes"));
+        assert!(!h.get_by_role_and_label(Role::Button, "Run").accesskit_node().is_disabled());
+
+        h.state_mut().run("ui.gp.open", json!({"tool": "clip", "values": {"clip": "Countries"}})).unwrap();
+        h.run();
+        assert_eq!(h.state().gp.values.get("clip").map(String::as_str), Some("Countries"));
+        assert!(!h.get_by_role_and_label(Role::Button, "Run").accesskit_node().is_disabled());
+    }
+
+    #[test]
     fn trace_network_starts_without_barriers() {
         let mut app = RustGisApp::with_sample();
         app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
@@ -12913,6 +12969,43 @@ pub(crate) mod tests {
             assert_eq!(h.state().gp.values.get(name).map(String::as_str), Some(path));
         }
         plugins::unload("pick-paths");
+    }
+
+    /// A folder can't come back as a layer. Only XYZ tiles have the single-archive alternative (#6347).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_form_refuses_a_geolibre_output_folder_before_starting_a_job() {
+        use rustgis_engine::cmd::gp;
+        // The tool list is global. Give this process its own manifests, without installing a runner.
+        if crate::isolate_account_test("panes::tests::the_form_refuses_a_geolibre_output_folder_before_starting_a_job") {
+            return;
+        }
+        let mut app = RustGisApp::with_sample();
+        if gp::geolibre_status()["supported"] == false {
+            return; // The UI crate can also be built without GeoLibre.
+        }
+        let tools = json!([
+            {"id": "raster_to_tiles", "params": [{"name": "output_dir", "io_role": "output", "required": true}]},
+            {"id": "lidar_tile", "params": [{"name": "output_directory", "io_role": "output", "required": false}]}
+        ]);
+        gp::external_load_manifests(&tools.to_string()).unwrap();
+        let ctx = egui::Context::default();
+        #[cfg(target_os = "linux")]
+        crate::i18n::pseudo::set(true);
+        for (tool, flag, tiles) in [("raster_to_tiles", "output_dir", true), ("lidar_tile", "output_directory", false)] {
+            let spec = rustgis_engine::analysis::tool(&format!("geolibre:{tool}")).unwrap();
+            launch_tool_form(&mut app, spec, &ctx);
+            assert!(app.gp.tool_run.is_none() && app.gp.web_run.is_none(), "{tool} started a job");
+            let (ok, lines) = app.gp.last.take().unwrap();
+            assert!(!ok);
+            assert_eq!(lines[0], tl!("RustGIS can't keep output folders."));
+            assert_eq!(lines.len(), if tiles { 3 } else { 2 });
+            if tiles {
+                assert!(lines[1].contains(tl_raw!("Raster to PMTiles")), "{lines:?}");
+            }
+            let hint = lines.last().unwrap();
+            assert!(hint.contains(&format!("geolibre {tool}")) && hint.contains(&format!("--{flag}")), "{lines:?}");
+        }
     }
 
     /// Run starts a built-in tool on a thread of its own: the pane shows it running, with Cancel,

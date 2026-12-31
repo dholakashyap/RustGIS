@@ -688,6 +688,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.table_standalone = None;
     // The layout open when it was saved; one the file doesn't have is the map view (#3446).
     s.active_layout = s.project.saved_open_layout();
+    s.active_report = None;
+    s.active_presentation = None;
+    s.active_notebook = None;
     s.tool = Tool::Explore;
     s.clear_history();
     // Drop any cached network graph whose owning layer left with the replaced project or its undo history.
@@ -1152,7 +1155,11 @@ fn new(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(basemap) = s.new_map_basemap {
         super::navigate::set_new_look(project.map_mut(), basemap, s.new_map_paper);
     }
+    let shown = super::navigate::set_new_view(project.map_mut(), &s.new_map_view, s.view_size);
     reset(s, project)?;
+    if !shown {
+        s.notify(super::navigate::NEW_VIEW_BEYOND, false);
+    }
     s.path = None;
     Ok(Value::Null)
 }
