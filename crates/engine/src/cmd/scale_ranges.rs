@@ -65,6 +65,9 @@ const MOST_RANGES: usize = 10_000;
 /// How many places or pieces are counted between two looks at Cancel: one feature can have millions.
 const LOOK_EVERY: usize = 4096;
 
+/// Why a layer whose features draw nothing that can be measured has no suggestion.
+const NO_SIZE: &str = "its features have no length or size to measure";
+
 /// Metres in a degree of latitude.
 const DEGREE_M: f64 = 111_195.0;
 
@@ -229,41 +232,55 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
     // ladder before it is the one to draw it from.
     let total = found.marks.max(if l.is_streamed() { stated(l, found.features) } else { 0.0 });
     let mut notes = String::new();
-    if l.is_streamed() {
-        notes.push_str("; it is read in place, so only the features read for the view were measured");
-    } else if measured < found.features {
-        notes.push_str(&format!("; measured from {measured} of its {} features", found.features));
-    }
-    if let Some((kept, of)) = found.thinned {
-        notes.push_str(&format!("; its crowding was measured from {kept} of {of} places"));
+    match (l.is_streamed(), measured < found.features) {
+        (true, true) => {
+            let read = found.features;
+            notes.push_str(&format!("; it is read in place, so only {measured} of the {read} features read for the view were measured"));
+        }
+        (true, false) => notes.push_str("; it is read in place, so only the features read for the view were measured"),
+        (false, true) => notes.push_str(&format!("; measured from {measured} of its {} features", found.features)),
+        (false, false) => {}
     }
     let cells = thousands(MOST_CELLS as f64);
+    // The cells see only what was measured, so these are parts of that and not of the whole layer.
+    let sampled = |of_all: bool| if of_all { "" } else { "sampled " };
+    if let Some((kept, of)) = found.thinned {
+        let sampled = sampled(found.every_feature);
+        notes.push_str(&format!("; its crowding was measured from {kept} of the {of} {sampled}places"));
+    }
     if found.places_out > 0 {
         notes.push_str(&format!(
-            "; {} of {} places were not counted, as they are in more than {cells} cells",
-            found.places_out, found.places
+            "; {} of the {} {}places were not counted, as they are in more than {cells} cells",
+            found.places_out,
+            found.places,
+            sampled(found.every_feature && found.thinned.is_none())
         ));
     }
     if found.length_out > 0.0 {
         let (out, all) = (metres(found.length_out), metres(found.length));
-        notes.push_str(&format!("; {out} of {all} of line was not counted, as it runs through more than {cells} cells"));
+        let sampled = sampled(found.every_feature);
+        notes.push_str(&format!("; {out} of the {all} of {sampled}line was not counted, as it runs through more than {cells} cells"));
     }
     if found.coarse > 0 {
         notes.push_str(&format!(
-            "; {} of {} line segments were counted in {} pieces longer than a cell",
+            "; {} of the {} {}line segments were counted in {} pieces longer than a cell",
             found.coarse,
             found.segments,
+            sampled(found.every_feature),
             thousands(MOST_PIECES)
         ));
+    }
+    if found.marks == 0.0 {
+        return Ok(Verdict { measured, ..Verdict::without("unknown", format!("{NO_SIZE}{notes}")) });
     }
     if found.one_place && total > CROWD {
         let reason = format!("most of its features lie at one place: no scale tells them apart{notes}");
         return Ok(Verdict { measured, ..Verdict::without("unknown", reason) });
     }
     let (status, scale) = match found.limit(total) {
-        // Lines of no length, say, at more than one place.
+        // Polygons of no size, say, at more than one place.
         None if total > CROWD => {
-            reason.push_str("its features have no length or size to measure");
+            reason.push_str(NO_SIZE);
             ("unknown", None)
         }
         Some(limit) if limit.scale < whole => {
@@ -316,7 +333,10 @@ struct Measured {
     /// How many are drawn and have a shape, and how many of those were looked at.
     features: usize,
     measured: usize,
-    /// How many places they are drawn at: more than one for a feature of many points or lines.
+    /// Whether all of them were looked at, not every second, third and so on.
+    every_feature: bool,
+    /// How many places they are drawn at: more than one for a feature of many points or lines, and
+    /// none for a line of no length.
     marks: f64,
     /// How far across a typical polygon is (metres).
     size: Option<f64>,
@@ -542,6 +562,7 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
     let mut sample = Sample { ds, drawn, to, step: 1 };
     let mut found = Measured { features: sample.count()?, ..Default::default() };
     sample.step = found.features.div_ceil(MOST_MEASURED).max(1);
+    found.every_feature = sample.step == 1;
     let mut sizes: Vec<f64> = Vec::new();
     let mut places = Places { kept: Vec::new(), every: 1, all: 0 };
     let (mut points, mut lines) = (0usize, 0usize);
@@ -550,12 +571,14 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
         let (c, over) = middle(&e);
         match g {
             Geometry::MultiPoint(many) => many.iter().try_for_each(|p| places.add(*p))?,
-            // Streets are as dense in one feature as in one each.
-            Geometry::Line(parts) if parts.len() > 1 => parts.iter().try_for_each(|part| {
-                let mut e = Extent::EMPTY;
-                part.iter().for_each(|c| e.expand(*c));
-                if e.is_empty() { Ok(()) } else { places.add(middle(&e).0) }
-            })?,
+            // Streets are as dense in one feature as in one each. A part that goes nowhere isn't one.
+            Geometry::Line(parts) => {
+                parts.iter().filter(|part| part.windows(2).any(|ends| ends.first() != ends.last())).try_for_each(|part| {
+                    let mut e = Extent::EMPTY;
+                    part.iter().for_each(|c| e.expand(*c));
+                    if e.is_empty() { Ok(()) } else { places.add(middle(&e).0) }
+                })?
+            }
             _ => places.add(c)?,
         }
         match g {

@@ -211,7 +211,7 @@ fn what_was_not_counted_is_said() {
     let row = one(&mut s, "many");
     // They are spread over all of it, so it is as dense as it was.
     assert_eq!(row["suggested"], 5_000.0, "{row}");
-    assert!(row["reason"].as_str().unwrap().ends_with("; its crowding was measured from 11250 of 22500 places"), "{row}");
+    assert!(row["reason"].as_str().unwrap().ends_with("; its crowding was measured from 11250 of the 22500 places"), "{row}");
     let street = |(x, y): (f64, f64)| Geometry::Line(vec![vec![at(x, y), at(x + 120.0, y)]]);
     let long = (0..5).map(|i| Geometry::Line(vec![vec![at(0.0, i as f64 * 9_000.0), at(1_000_000.0, i as f64 * 9_000.0)]]));
     s.map_mut().add_dataset(layer("spread", GeometryType::Polyline, grid(100, 120.0).map(street).chain(long)));
@@ -219,12 +219,12 @@ fn what_was_not_counted_is_said() {
     // None of the places is left out here, only a part of the lines.
     let reason = row["reason"].as_str().unwrap();
     assert!(!reason.contains("places"), "{row}");
-    assert!(reason.ends_with("; 5 of 10005 line segments were counted in 1,000 pieces longer than a cell"), "{row}");
+    assert!(reason.ends_with("; 5 of the 10005 line segments were counted in 1,000 pieces longer than a cell"), "{row}");
     let (_, length) = reason.split_once("; ").unwrap();
-    let (out, rest) = length.split_once(" km of 6200 km of line was not counted, as it runs through more than 2,000 cells").unwrap();
+    let (out, rest) = length.split_once(" km of the 6200 km of line was not counted, as it runs through more than 2,000 cells").unwrap();
     // The five make 5,000 cells, and the streets fill some of the 2,000.
     assert!((3_000.0..3_600.0).contains(&out.parse::<f64>().unwrap()), "{row}");
-    assert!(rest.starts_with("; 5 of "), "{row}");
+    assert!(rest.starts_with("; 5 of the "), "{row}");
     assert!(!one(&mut s, "buildings")["reason"].as_str().unwrap().contains(';'));
 }
 
@@ -232,17 +232,78 @@ fn what_was_not_counted_is_said() {
 fn places_in_too_many_cells_are_counted_apart_from_lines() {
     let mut s = country();
     // A town, and a row of places far apart on each of its four sides, each in a cell of its own.
-    let town = grid(135, 25.0);
-    let far = (1..=390).flat_map(|i| {
-        let d = i as f64 * 2_000.0;
-        [(-d, 1_700.0), (3_400.0 + d, 1_700.0), (1_700.0, -d), (1_700.0, 3_400.0 + d)]
-    });
-    s.map_mut().add_dataset(layer("spread", GeometryType::Point, town.chain(far).map(|(x, y)| Geometry::Point(at(x, y)))));
+    let spread = |town: usize, far: usize| {
+        // One side after the other, so every second place is of each of them.
+        let far = (0..4).flat_map(move |side| {
+            (1..=far).map(move |i| {
+                let d = i as f64 * 2_000.0;
+                [(-d, 1_700.0), (3_400.0 + d, 1_700.0), (1_700.0, -d), (1_700.0, 3_400.0 + d)][side]
+            })
+        });
+        grid(town, 25.0).chain(far).map(|(x, y)| at(x, y)).collect::<Vec<Coord>>()
+    };
+    let points = spread(135, 390).into_iter().map(Geometry::Point);
+    s.map_mut().add_dataset(layer("spread", GeometryType::Point, points));
+    let out = |row: &Value, before: &str, after: &str| {
+        let note = row["reason"].as_str().unwrap().split_once(before).unwrap_or_else(|| panic!("{row}")).1;
+        note.strip_suffix(after).unwrap().parse::<usize>().unwrap()
+    };
+    let row = one(&mut s, "spread");
+    let left_out = out(&row, "; ", " of the 19785 places were not counted, as they are in more than 2,000 cells");
+    assert!((1..400).contains(&left_out), "{row}");
+    // Past the most places kept, the count is of those that were.
+    s.map_mut().add_dataset(layer("many", GeometryType::Point, [Geometry::MultiPoint(spread(192, 770))]));
+    let row = one(&mut s, "many");
+    let left_out = out(
+        &row,
+        "; its crowding was measured from 19972 of the 39944 places; ",
+        " of the 19972 sampled places were not counted, as they are in more than 2,000 cells",
+    );
+    assert!((1..2_000).contains(&left_out), "{row}");
+}
+
+#[test]
+fn line_left_out_of_every_nth_feature_is_of_the_sampled_line() {
+    let mut s = country();
+    let street = |(x, y): (f64, f64)| Geometry::Line(vec![vec![at(x, y), at(x + 120.0, y)]]);
+    // Of 62,500 every second one is measured, so also half of the ten long ones.
+    let long = (0..10).map(|i| Geometry::Line(vec![vec![at(0.0, i as f64 * 9_000.0), at(1_000_000.0, i as f64 * 9_000.0)]]));
+    s.map_mut().add_dataset(layer("spread", GeometryType::Polyline, grid(250, 120.0).take(62_490).map(street).chain(long)));
     let row = one(&mut s, "spread");
     let reason = row["reason"].as_str().unwrap();
-    let (_, note) = reason.split_once("; ").unwrap();
-    let out = note.strip_suffix(" of 19785 places were not counted, as they are in more than 2,000 cells").unwrap();
-    assert!((1..400).contains(&out.parse::<usize>().unwrap()), "{row}");
+    assert!(reason.contains("; measured from 31250 of its 62500 features; "), "{row}");
+    assert!(reason.contains(" km of the 8749 km of sampled line was not counted"), "{row}");
+    assert!(reason.ends_with(", as it runs through more than 2,000 cells"), "{row}");
+    // Four of 9,000 km: a thousandth of one is longer than a cell.
+    let long = (0..4).map(|i| Geometry::Line(vec![vec![at(0.0, i as f64 * 9_000.0), at(9_000_000.0, i as f64 * 9_000.0)]]));
+    s.map_mut().add_dataset(layer("longer", GeometryType::Polyline, grid(250, 120.0).take(62_496).map(street).chain(long)));
+    let row = one(&mut s, "longer");
+    assert!(row["reason"].as_str().unwrap().contains(" sampled line segments were counted in 1,000 pieces longer than a cell"), "{row}");
+}
+
+#[test]
+fn parts_that_go_nowhere_change_nothing() {
+    let mut s = country();
+    let road = vec![at(0.0, 0.0), at(90_000.0, 0.0)];
+    let empty = |ends: usize| (0..400).map(move |i| vec![at((i % 7) as f64 * 5_000.0, 3_000.0); ends]);
+    s.map_mut().add_dataset(layer("road", GeometryType::Polyline, [Geometry::Line(vec![road.clone()])]));
+    let alone = one(&mut s, "road");
+    for ends in [1, 2] {
+        let parts = std::iter::once(road.clone()).chain(empty(ends)).collect();
+        let name = format!("road{ends}");
+        s.map_mut().add_dataset(layer(&name, GeometryType::Polyline, [Geometry::Line(parts)]));
+        let row = one(&mut s, &name);
+        assert_eq!((&row["status"], &row["reason"]), (&alone["status"], &alone["reason"]), "{row}");
+        s.map_mut().add_dataset(layer("nowhere", GeometryType::Polyline, [Geometry::Line(empty(ends).collect())]));
+        let row = one(&mut s, "nowhere");
+        assert_eq!(
+            (&row["status"], &row["reason"]),
+            (&json!("unknown"), &json!("its features have no length or size to measure")),
+            "{row}"
+        );
+        let id = s.map().layer_by_name("nowhere").unwrap().id;
+        s.map_mut().layers.retain(|l| l.id != id);
+    }
 }
 
 #[test]
@@ -307,7 +368,7 @@ fn features_all_at_one_place_have_no_readable_scale() {
     s.map_mut().add_dataset(layer("together", GeometryType::Point, [many]));
     let reason = one(&mut s, "together")["reason"].as_str().unwrap().to_string();
     assert!(
-        reason.contains("no scale tells them apart; its crowding was measured from ") && reason.contains(" of 30000 places"),
+        reason.contains("no scale tells them apart; its crowding was measured from ") && reason.contains(" of the 30000 places"),
         "{reason}"
     );
 }
@@ -328,6 +389,19 @@ fn a_layer_read_in_place_counts_what_its_query_keeps() {
     s.map_mut().layer_mut(id).unwrap().dataset = ds;
     let all = one(&mut s, "wells");
     assert_eq!((&all["suggested"], &all["features"]), (&json!(5_000.0), &json!(10_000)), "{all}");
+    assert!(
+        all["reason"].as_str().unwrap().ends_with("; it is read in place, so only the features read for the view were measured"),
+        "{all}"
+    );
+    // A view can hold more than are measured.
+    let ds = s.map_mut().layer_mut(id).unwrap().dataset.clone();
+    s.map_mut().layer_mut(id).unwrap().dataset =
+        layer("wells", GeometryType::Point, grid(250, 25.0).map(|(x, y)| Geometry::Point(at(x, y))));
+    let many = one(&mut s, "wells");
+    let note = "; it is read in place, so only 31250 of the 62500 features read for the view were measured; its crowding was measured \
+                from 15625 of the 31250 sampled places";
+    assert!(many["reason"].as_str().unwrap().ends_with(note), "{many}");
+    s.map_mut().layer_mut(id).unwrap().dataset = ds;
     s.run("layer.definitionQuery", &json!({"layer": "wells", "where": "n < 200"})).unwrap();
     let few = one(&mut s, "wells");
     assert_eq!((&few["status"], &few["measured"]), (&json!("always"), &json!(200)), "{few}");
