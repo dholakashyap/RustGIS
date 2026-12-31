@@ -226,7 +226,7 @@ struct Values {
     known: Vec<BTreeSet<String>>,
     /// Features whose road type is written in a way past [`MOST_SPELLINGS`].
     misspelt: usize,
-    /// The first of the values it doesn't know, in order.
+    /// Of the values it doesn't know, those that sort first.
     unknown: BTreeSet<String>,
     unknown_count: usize,
     /// There are more than were counted.
@@ -286,12 +286,11 @@ impl Values {
         self.known.iter().any(|v| !v.is_empty())
     }
 
-    /// Of a layer read in place only the view's features are here: the other types get their
-    /// classes too, for when they come.
+    /// Of a layer read in place only the view's features are here: every type gets its class too,
+    /// for when it comes, also one that is written in another way in this view.
     fn complete(&mut self) {
         for (values, road) in self.known.iter_mut().zip(&ROADS) {
-            let here: Vec<String> = values.iter().map(|v| plain(v)).collect();
-            values.extend(road.values.iter().filter(|v| !here.iter().any(|h| h == *v)).map(|v| (*v).to_string()));
+            values.extend(road.values.iter().map(|v| (*v).to_string()));
         }
     }
 }
@@ -493,7 +492,8 @@ fn style(s: &mut Session, p: &Value) -> CmdResult {
     if count > 0 {
         let named = values.unknown.iter().map(|v| NoticeText::format("'{value}'", [("value", v.clone().into())]));
         let mut named = NoticeText::list(named.take(NAMED_IN_NOTICE));
-        let more = count.saturating_sub(NAMED_IN_NOTICE);
+        // Two long ones can be cut to the same name.
+        let more = count.saturating_sub(values.unknown.len().min(NAMED_IN_NOTICE));
         if more > 0 {
             named = NoticeText::format("{list} and {count} more", [("list", named), ("count", more.to_string().into())]);
         }

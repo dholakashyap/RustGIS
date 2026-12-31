@@ -28,6 +28,8 @@ pub(crate) struct Look {
     key: Option<Key>,
     state: Option<State>,
     stop: Arc<AtomicBool>,
+    /// Whether the pane asked in this frame.
+    asked: bool,
     /// How many looks were started: once per change, not once per frame.
     #[cfg(test)]
     pub(crate) starts: usize,
@@ -42,6 +44,7 @@ impl Drop for Look {
 impl Look {
     /// Whether `l` has road types: no while it looks. `off_frame`: look on a thread of its own.
     pub(crate) fn has(&mut self, ctx: &egui::Context, l: &Layer, off_frame: bool) -> bool {
+        self.asked = true;
         let query = l.definition_query.as_deref().unwrap_or_default();
         let layer = l.instance_id().to_string();
         if !self.key.as_ref().is_some_and(|key| key.is(query, &layer, &l.dataset)) {
@@ -60,6 +63,20 @@ impl Look {
             }
         }
         matches!(self.state, Some(State::Done(true)))
+    }
+
+    /// Whether it is still looking, for the pane to say so.
+    pub(crate) fn looking(&self) -> bool {
+        matches!(self.state, Some(State::Looking(_)))
+    }
+
+    /// Once a frame: a look that the pane no longer asks for is stopped, as another kind of layer
+    /// was selected, say, or the pane was closed. It holds the layer's rows.
+    pub(crate) fn frame(&mut self) {
+        if !std::mem::take(&mut self.asked) && self.looking() {
+            self.stop.store(true, Ordering::Relaxed);
+            (self.key, self.state) = (None, None);
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context, l: &Layer, off_frame: bool) -> State {
@@ -121,8 +138,6 @@ mod tests {
     fn one_road_among_many_features_is_found_off_the_frame() {
         let mut look = Look::default();
         let mut roads = layer(100_001, 1);
-        assert!(!look.has(&egui::Context::default(), &roads, true), "not in the frame that starts it");
-        assert!(matches!(look.state, Some(State::Looking(_))));
         assert!(landed(&mut look, &roads));
         roads.definition_query = Some("highway = 'primary'".into());
         assert!(landed(&mut look, &roads));
@@ -148,6 +163,27 @@ mod tests {
         let last = look.stop.clone();
         drop(look);
         assert!(last.load(Ordering::Relaxed));
+    }
+
+    /// A look goes on while the pane asks for it in each frame, and is stopped when it doesn't.
+    #[test]
+    fn a_look_nobody_asks_for_is_stopped() {
+        let mut look = Look::default();
+        let ctx = egui::Context::default();
+        let roads = layer(5_000, 4_999);
+        look.has(&ctx, &roads, true);
+        // As when the thread hasn't landed yet, however fast it is.
+        look.state = Some(State::Looking(Slot::default()));
+        look.frame();
+        assert!(look.looking() && !look.stop.load(Ordering::Relaxed));
+        look.frame();
+        assert!(!look.looking() && look.stop.load(Ordering::Relaxed));
+        // An answer is kept.
+        assert!(landed(&mut look, &roads));
+        look.frame();
+        look.frame();
+        assert!(look.has(&ctx, &roads, true));
+        assert_eq!(look.starts, 2);
     }
 
     /// A look stopped among the features ends there. The first check is the one of the query.

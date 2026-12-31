@@ -5858,6 +5858,13 @@ fn merged_but_apart(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t:
 /// Roads by Type (`layer.styleRoads`), for a line layer that has road types.
 fn roads_by_type(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
     if !app.road_types.has(ui.ctx(), l, !cfg!(target_arch = "wasm32")) {
+        // It ends by itself when another layer is selected or the pane is closed.
+        if app.road_types.looking() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(tl!("Looking for road types…"));
+            });
+        }
         return;
     }
     ui.menu_button(tl!("Roads by Type"), |ui| {

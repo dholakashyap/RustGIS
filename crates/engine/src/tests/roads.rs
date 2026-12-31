@@ -156,11 +156,11 @@ fn a_layer_read_in_place_says_what_was_not_looked_at() {
     );
     let some = said(&["primary", "raceway"], 2);
     assert!(some.len() == 1 && some[0].contains("1 road type(s) it doesn't know among the features read for the view"), "{some:?}");
-    assert_eq!(said(&["primary", "path"], 2), [""; 0]);
+    assert!(said(&["primary", "path"], 2).is_empty());
 }
 
 #[test]
-fn a_type_of_a_layer_read_in_place_is_listed_once_however_it_is_written() {
+fn a_type_of_a_layer_read_in_place_has_its_class_however_a_later_view_writes_it() {
     let mut s = roads("class", &["Motorway", "primary"]);
     let path = std::env::temp_dir().join(format!("rustgis-6288-{}-written.geojson", std::process::id()));
     rustgis_data::io::write_path(&layer(&s).dataset, &path).unwrap();
@@ -169,7 +169,9 @@ fn a_type_of_a_layer_read_in_place_is_listed_once_however_it_is_written() {
     std::fs::remove_file(path).ok();
     s.map_mut().layer_mut(id).unwrap().dataset = layer(&s).dataset.clone();
     let out = s.run("layer.styleRoads", &json!({"layer": id})).unwrap();
-    assert_eq!(out["classes"][0], json!({"label": "Motorway", "values": ["Motorway", "motorway_link"]}), "{out}");
+    assert_eq!(out["classes"][0], json!({"label": "Motorway", "values": ["Motorway", "motorway", "motorway_link"]}), "{out}");
+    // One class, so one legend entry.
+    assert_eq!(out["classes"].as_array().unwrap().iter().filter(|c| c["label"] == "Motorway").count(), 1, "{out}");
 }
 
 #[test]
@@ -190,6 +192,10 @@ fn however_many_values_there_are_only_some_are_kept() {
     assert!(out["other"].as_array().unwrap().iter().all(|v| v.as_str().unwrap().chars().count() == 61), "{out}");
     assert!(said.iter().any(|t| t.contains("100 road type(s) it doesn't know are drawn as")), "{said:?}");
     assert!(said.iter().any(|t| t.contains("2 feature(s) are drawn as") && t.contains("in more than 10 ways")), "{said:?}");
+    // Values that are cut to the same name are named once and all counted.
+    let alike: Vec<String> = std::iter::once("primary".to_string()).chain((0..20).map(|n| format!("{}{n:03}", "x".repeat(100)))).collect();
+    let (_, said_alike) = run(&alike);
+    assert!(said_alike.iter().any(|t| t.contains("20 road type(s)") && t.contains(" and 19 more")), "{said_alike:?}");
     values.push("another".into());
     let (out, said) = run(&values);
     assert_eq!((&out["otherCount"], &out["otherCountIsLeast"]), (&json!(100), &json!(true)), "{out}");
