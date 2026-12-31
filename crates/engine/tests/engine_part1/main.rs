@@ -7,6 +7,7 @@ use common::*;
 use rustgis_engine::{Project, Session, sample};
 use serde_json::{Value, json};
 
+mod check_colors;
 mod elevation_tiles;
 mod heights_edits;
 mod label_lock_pictures;

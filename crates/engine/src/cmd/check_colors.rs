@@ -28,6 +28,9 @@ const TITLE: &str = "Check Map Colors";
 /// several times that.
 const ALIKE: f64 = 8.0;
 
+#[cfg(not(target_arch = "wasm32"))]
+const CHANGED: &str = "the layer changed while its colours were checked: ask again";
+
 /// The most classes of a layer compared with each other.
 const MOST_CLASSES: usize = 500;
 
@@ -111,19 +114,21 @@ impl Job {
         Ok(Job { map: s.map().detached(), layer, vision, limit })
     }
 
-    /// Whether the layer is still drawn as it was for `was`, so that its answer holds.
+    /// Whether the layer is drawn on `map` as it was where this was asked, so that its answer holds.
     #[cfg(not(target_arch = "wasm32"))]
-    fn same(&self, was: &Job) -> bool {
-        let (Some(a), Some(b)) = (self.map.layer(self.layer), was.map.layer(was.layer)) else { return false };
-        self.layer == was.layer
-            && a.dataset.features.shares(&b.dataset.features)
-            && a.dataset.fields == b.dataset.fields
+    fn holds(&self, map: &Map) -> bool {
+        let (Some(a), Some(b)) = (map.layer(self.layer), self.map.layer(self.layer)) else { return false };
+        a.dataset.features.shares(&b.dataset.features)
+            && a.same_drawn_source(b)
+            && (&a.name, &a.dataset.fields) == (&b.name, &b.dataset.fields)
             && (&a.renderer, &a.line_strokes, &a.fill_layers) == (&b.renderer, &b.line_strokes, &b.fill_layers)
             && (&a.symbol_by, &a.size_by, a.stroke_levels) == (&b.symbol_by, &b.size_by, b.stroke_levels)
-            && (&a.definition_query, a.visible) == (&b.definition_query, b.visible)
-            && unsupported(&self.map, a) == unsupported(&was.map, b)
-            && self.map.layer_opacity(a) == was.map.layer_opacity(b)
-            && self.map.scale() == was.map.scale()
+            && (&a.definition_query, &a.display_filters) == (&b.definition_query, &b.display_filters)
+            && a.time.as_ref().map(|t| (&t.field, t.window)) == b.time.as_ref().map(|t| (&t.field, t.window))
+            && unsupported(map, a) == unsupported(&self.map, b)
+            && map.layer_opacity(a) == self.map.layer_opacity(b)
+            && (map.scale(), map.palette()) == (self.map.scale(), self.map.palette())
+            && covers_something(map, a) == covers_something(&self.map, b)
     }
 }
 
@@ -161,17 +166,17 @@ fn retain(s: &Session, job: &Job) -> crate::undo_memory::ReadRows {
 /// without a window does it here, and so does the browser, which has one thread.
 fn check(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(ahead) = super::reads::take::<Ahead>(s, NAME) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !ahead.job.holds(s.map()) {
+            return Err(CHANGED.into());
+        }
         return ahead.done;
     }
     let job = Job::of(s, p)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(ahead) = super::gp::take_read::<Ahead>(s, NAME, p)? {
-            return if job.same(&ahead.job) {
-                ahead.done
-            } else {
-                Err("the layer changed while its colours were checked: ask again".into())
-            };
+            return if job.layer == ahead.job.layer && ahead.job.holds(s.map()) { ahead.done } else { Err(CHANGED.into()) };
         }
         if s.statistics_window_thread == Some(std::thread::current().id()) {
             return Err(format!(
@@ -363,7 +368,8 @@ fn class(l: &Layer, row: usize, key: Option<usize>, classer: &Classer, opacity: 
     let kind = l.geometry_type();
     let (symbol, strokes, fills) = l.renderer.style_fills_with(&l.dataset, row, classer);
     let strokes = strokes.unwrap_or(&l.line_strokes);
-    let faded = |c: Rgba| c.with_alpha((f32::from(c.a()) * opacity).round().clamp(0.0, 255.0) as u8);
+    // A width by an expression is another for each feature.
+    let by_width = l.symbol_by.stroke_width.is_some();
     let mut made = Class {
         label: label(&l.renderer, key),
         colors: Vec::new(),
@@ -376,28 +382,35 @@ fn class(l: &Layer, row: usize, key: Option<usize>, classer: &Classer, opacity: 
         dash: None,
     };
     let single = |color: Option<Rgba>, made: &mut Class| {
-        if let Some(color) = color.map(faded).filter(|c| c.a() > 0) {
+        if let Some(color) = color.filter(|c| c.a() > 0) {
             made.see_through = color.a() < 255;
             made.colors.push(over(color, paper));
         }
     };
     match kind {
-        GeometryType::Polyline if strokes.is_empty() => single(Some(symbol.stroke), &mut made),
+        GeometryType::Polyline if strokes.is_empty() => {
+            single((by_width || symbol.stroke_width > 0.0).then_some(symbol.stroke), &mut made);
+        }
         GeometryType::Polyline => {
             if strokes.iter().any(|s| s.markers.is_some() || s.arrow.is_some()) {
                 made.unknown = Some("marks or arrows are drawn along it");
             } else if strokes.iter().any(|s| s.gradient.is_some()) {
                 made.unknown = Some("its colour changes along the line");
             }
-            stacked_strokes(&mut made, l, &symbol, strokes, &faded, paper);
+            stacked_strokes(&mut made, l, &symbol, strokes, paper);
         }
         GeometryType::Polygon => {
             let plain = [FillLayer::default()];
             let fills = fills.unwrap_or(&l.fill_layers);
-            stacked_fills(&mut made, l, &symbol, if fills.is_empty() { &plain } else { fills }, &faded, paper);
+            stacked_fills(&mut made, l, &symbol, if fills.is_empty() { &plain } else { fills }, paper);
             if made.colors.is_empty() {
-                let color = strokes.last().map(|top| top.color.unwrap_or(symbol.stroke));
-                single(color.or((symbol.stroke_width > 0.0).then_some(symbol.stroke)), &mut made);
+                let drawn = |s: &&LineStroke| s.width.map_or(by_width || symbol.stroke_width > 0.0, |w| w > 0.0);
+                let color = if strokes.is_empty() {
+                    (by_width || symbol.stroke_width > 0.0).then_some(symbol.stroke)
+                } else {
+                    strokes.iter().rfind(drawn).map(|top| top.color.unwrap_or(symbol.stroke))
+                };
+                single(color, &mut made);
             }
         }
         _ if !strokes.is_empty() => made.unknown = Some("it is drawn as a stack of marks"),
@@ -408,6 +421,13 @@ fn class(l: &Layer, row: usize, key: Option<usize>, classer: &Classer, opacity: 
             }
         }
     }
+    // The layer is drawn on its own, and then placed at its opacity.
+    let shown = (opacity * 255.0).round().clamp(0.0, 255.0) / 255.0;
+    if shown <= 0.0 {
+        made.colors.clear();
+    }
+    made.see_through |= shown < 1.0 && !made.colors.is_empty();
+    made.colors.iter_mut().for_each(|c| *c = paper.lerp(*c, f64::from(shown)));
     made
 }
 
@@ -420,12 +440,14 @@ fn in_order<T>(l: &Layer, stack: &[T], level: impl Fn(&T) -> Option<u8>) -> Vec<
     order
 }
 
-/// The strokes of a line, the lowest first: what each looks like on those under it. One that is
-/// covered by a wider or equally wide one isn't seen.
-fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[LineStroke], faded: &dyn Fn(Rgba) -> Rgba, paper: Rgba) {
+/// The strokes of a line, the lowest first: what each looks like on those under it. One that lies
+/// within a wider opaque one over it, or an equally wide one, isn't seen.
+fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[LineStroke], paper: Rgba) {
     struct Seen {
         color: Rgba,
         width: f32,
+        /// The width of a stroke in the middle of the line that covers it.
+        reach: f32,
         /// It is drawn all along the line, and in its middle.
         whole: bool,
         /// Nothing under the line shows through it.
@@ -433,20 +455,22 @@ fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[Line
     }
     let mut seen: Vec<Seen> = Vec::new();
     for s in in_order(l, strokes, |s| s.level).into_iter().filter_map(|i| strokes.get(i)) {
-        let (color, width) = (faded(s.color.unwrap_or(symbol.stroke)), s.width.unwrap_or(symbol.stroke_width));
-        if color.a() == 0 {
+        let (color, width) = (s.color.unwrap_or(symbol.stroke), s.width.unwrap_or(symbol.stroke_width));
+        let by_feature = s.width.is_none() && l.symbol_by.stroke_width.is_some();
+        if color.a() == 0 || width.is_nan() || (width <= 0.0 && !by_feature) {
             continue;
         }
-        let whole = s.dash.is_none() && s.offset == 0.0;
-        let under = seen.iter().rev().find(|u| u.whole && u.width >= width && s.offset == 0.0);
+        let (whole, reach) = (s.dash.is_none() && s.offset == 0.0, width + 2.0 * s.offset.abs());
+        let under = seen.iter().rev().find(|u| u.whole && u.width >= reach);
         let one = Seen {
             color: over(color, under.map_or(paper, |u| u.color)),
             width,
+            reach,
             whole,
             opaque: color.a() == 255 || under.is_some_and(|u| u.opaque),
         };
         if whole && color.a() == 255 {
-            seen.retain(|u| !u.whole || u.width > width);
+            seen.retain(|u| u.reach > width);
         }
         seen.push(one);
         made.dash = s.dash;
@@ -457,25 +481,43 @@ fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[Line
 }
 
 /// The fills of a polygon, the lowest first: what each looks like on those under it. A plain one
-/// covers those under it, or colours them where it is see-through.
-fn stacked_fills(made: &mut Class, l: &Layer, symbol: &Symbol, fills: &[FillLayer], faded: &dyn Fn(Rgba) -> Rgba, paper: Rgba) {
+/// covers those under it, or colours them where it is see-through, and one with the pattern of
+/// another lies on that. A pattern in the colour of the plain fill it is on isn't seen.
+fn stacked_fills(made: &mut Class, l: &Layer, symbol: &Symbol, fills: &[FillLayer], paper: Rgba) {
     let (mut ground, mut opaque) = (paper, false);
     let mut seen: Vec<(Rgba, FillPattern)> = Vec::new();
     for fill in in_order(l, fills, |f| f.level).into_iter().filter_map(|i| fills.get(i)) {
-        let color = faded(fill.color.unwrap_or(symbol.fill));
-        if color.a() == 0 {
+        if !fill.draws(symbol.fill) {
             continue;
         }
-        if matches!(fill.pattern, FillPattern::Gradient { .. } | FillPattern::Shapeburst { .. }) {
-            made.unknown = Some("its fill changes colour from one place to another");
+        let mut color = fill.color.unwrap_or(symbol.fill);
+        let pattern = match fill.pattern {
+            // Its lines leave nothing between them.
+            FillPattern::Hatch { spacing, width, .. } if width >= spacing => FillPattern::Solid,
+            other => other,
+        };
+        match pattern {
+            FillPattern::Gradient { .. } | FillPattern::Shapeburst { .. } => {
+                made.unknown = Some("its fill changes colour from one place to another");
+            }
+            FillPattern::Dots { marker: Marker::Picture(p), .. } if !p.is_default() => {
+                made.unknown = Some("it is filled with an image");
+            }
+            FillPattern::Dots { outline: Some(outline), .. } if color.a() == 0 => color = outline,
+            _ => {}
         }
-        let look = over(color, ground);
-        if fill.pattern == FillPattern::Solid {
+        if pattern == FillPattern::Solid {
             seen.retain(|(_, pattern)| color.a() < 255 && *pattern != FillPattern::Solid);
             seen.iter_mut().for_each(|(under, _)| *under = over(color, *under));
-            (ground, opaque) = (look, opaque || color.a() == 255);
+            (ground, opaque) = (over(color, ground), opaque || color.a() == 255);
+            seen.push((ground, pattern));
+            continue;
         }
-        seen.push((look, fill.pattern));
+        let same = seen.iter().position(|(_, under)| *under == pattern).map(|i| seen.remove(i).0);
+        let look = over(color, same.unwrap_or(ground));
+        if !(opaque && look == ground && seen.iter().all(|(_, under)| *under == FillPattern::Solid)) {
+            seen.push((look, pattern));
+        }
     }
     made.see_through = !seen.is_empty() && !opaque;
     (made.colors, made.patterns) = seen.into_iter().unzip();

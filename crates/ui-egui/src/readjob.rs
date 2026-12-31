@@ -3864,7 +3864,11 @@ mod tests {
         assert!(said.iter().any(|n| n.text.starts_with("Check Map Colors: ")), "{said:?}");
         let script = json!({"script": "map.checkColors {\"layer\": \"Countries\"}"});
         assert_eq!(app.run_by_user("script.run", script).unwrap()["started"], "Run Script");
+        let reply = crate::Slot::default();
+        app.reads.job.as_mut().unwrap().asked.then = Some(Completion::Arrived(reply.clone()));
         landed(&mut app, 60);
+        let Some(Landed::Ran(Ok(answer))) = reply.lock().unwrap().take() else { panic!("the script did not land") };
+        assert!(answer["ran"][0]["result"]["problemCount"].is_u64(), "{answer}");
         assert_eq!(app.session.undo_depth(), undo);
     }
 
