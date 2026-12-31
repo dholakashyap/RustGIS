@@ -1280,8 +1280,8 @@ black and white print, is checked only when it is asked for, as lightness alone 
 apart). Two classes look alike when they are less than 8 apart in OKLab, where black and white are 100
 apart. Classes whose polygons touch each other come first, then the most alike.
 
-Lines of which one is twice as wide or only one is dashed, points with another marker or half as
-large again, and polygons with another pattern are told apart by that. Two classes with the same hatch
+Lines of which one is twice as wide or that are dashed differently, points with another marker or half
+as large again, and polygons with another pattern are told apart by that. Two classes with the same hatch
 are compared by its colours. Of classes with as many strokes or fills as each other, the two that
 differ most count.
 
@@ -1290,7 +1290,7 @@ done about it. `problemCount` counts all of them, also past `limit`. `notChecked
 judge, and why: a layer that isn't drawn by Unique Values, or is coloured by an expression, blended,
 extruded or drawn as a heat map; a class drawn with a gradient or an image; and a see-through layer
 over others, whose classes are compared on the map's background. In a layer of more than 2 million
-polygons, or with very many corners, `touching` is `null` where it could not be looked up. It doesn't
+polygons (fewer when little memory is free), or with very many corners, `touching` is `null` where it could not be looked up. It doesn't
 compare the layer with what is under it. It judges the symbols' colours, not the drawn pixels, and is
 no certificate of conformance. Example: `map.checkColors={"layer": "Land use"}` answers, say,
 `{"problems": [{"check": "alike", "layer": "Land use", "layerId": 3, "class": "Farm", "color":

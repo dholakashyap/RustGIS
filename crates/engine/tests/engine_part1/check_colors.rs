@@ -318,6 +318,28 @@ fn a_style_that_cannot_be_judged_is_named() {
         let found = check(&mut s, json!({}));
         assert_eq!((pairs(&found), said(&found)), (vec![pair("a", "c")], vec![(json!("b"), why.to_string())]));
     }
+    // Of two without a fill the outlines are compared, unless one is more than a colour.
+    let hollow = vec![FillLayer { color: Some(clear), ..Default::default() }];
+    let mut outlined = |stroke: Value| {
+        let read = |stroke: Value| vec![serde_json::from_value::<rustgis_map::symbology::LineStroke>(stroke).unwrap()];
+        if let Renderer::Unique { class_fills, class_strokes, .. } = &mut s.map_mut().layer_mut(id).unwrap().renderer {
+            for (class, stroke) in [("b", stroke), ("c", json!({"color": BLUE, "width": 1.0}))] {
+                class_fills.insert(class.into(), hollow.clone());
+                class_strokes.insert(class.into(), read(stroke));
+            }
+        }
+        let found = check(&mut s, json!({}));
+        (pairs(&found), said(&found))
+    };
+    assert_eq!(outlined(json!({"color": BLUE, "width": 1.0})), (vec![pair("b", "c")], vec![]));
+    let (red, along) = (Rgba::rgb(255, 0, 0), "marks or arrows are drawn along it");
+    for (stroke, why) in [
+        (json!({"color": BLUE, "width": 1.0, "gradient": {"from": BLUE, "to": red}}), "its colour changes along the line"),
+        (json!({"color": BLUE, "width": 1.0, "arrow": {}}), along),
+        (json!({"color": BLUE, "width": 1.0, "markers": {}}), along),
+    ] {
+        assert_eq!(outlined(stroke), (vec![], vec![(json!("b"), why.to_string())]));
+    }
     let changes: [(fn(&mut rustgis_map::Layer), &str); 5] = [
         (|l| l.symbol_by.fill = Some("'#ff0000'".into()), "it is coloured by an expression"),
         (|l| l.blend = rustgis_map::effects::Blend::Multiply, "it is blended with what is under it"),

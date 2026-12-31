@@ -48,8 +48,11 @@ const OTHER_ANGLE: f32 = 15.0;
 /// A row that is in no class, as it isn't drawn.
 const NO_CLASS: u32 = u32::MAX;
 
-/// The most polygons looked at for those that touch: 48 bytes are kept of each.
-const MOST_AREAS: usize = if cfg!(test) { 5_000 } else { 2_000_000 };
+/// The most polygons looked at for those that touch, 48 bytes each: what the memory left has room
+/// for, up to 2 million.
+fn most_areas() -> usize {
+    if cfg!(test) { 5_000 } else { rustgis_data::memory::planned(250_000, 2_000_000, 48) }
+}
 
 /// The most edges of one polygon kept to compare with another's: 32 bytes each.
 const MOST_EDGES: usize = 1_000_000;
@@ -263,7 +266,7 @@ fn answer(job: &Job) -> CmdResult {
                 skip(
                     &mut not_checked,
                     None,
-                    "it has too many polygons or corners to look at them all for those that touch: \"touching\" is null where that isn't known",
+                    "it has too many polygons or corners to look at them all for those that touch: \"touching\" is null where that isn't known. A layer with only a part of them can be checked for it",
                 );
             }
         }
@@ -392,11 +395,7 @@ fn class(l: &Layer, row: usize, key: Option<usize>, classer: &Classer, opacity: 
             single((by_width || symbol.stroke_width > 0.0).then_some(symbol.stroke), &mut made);
         }
         GeometryType::Polyline => {
-            if strokes.iter().any(|s| s.markers.is_some() || s.arrow.is_some()) {
-                made.unknown = Some("marks or arrows are drawn along it");
-            } else if strokes.iter().any(|s| s.gradient.is_some()) {
-                made.unknown = Some("its colour changes along the line");
-            }
+            made.unknown = more_than_a_colour(strokes);
             stacked_strokes(&mut made, l, &symbol, strokes, paper);
         }
         GeometryType::Polygon => {
@@ -411,6 +410,8 @@ fn class(l: &Layer, row: usize, key: Option<usize>, classer: &Classer, opacity: 
                     strokes.iter().rfind(drawn).map(|top| top.color.unwrap_or(symbol.stroke))
                 };
                 single(color, &mut made);
+                // An outline is a stack of strokes too, with all a line can have.
+                made.unknown = made.unknown.or_else(|| more_than_a_colour(strokes));
             }
         }
         _ if !strokes.is_empty() => made.unknown = Some("it is drawn as a stack of marks"),
@@ -429,6 +430,14 @@ fn class(l: &Layer, row: usize, key: Option<usize>, classer: &Classer, opacity: 
     made.see_through |= shown < 1.0 && !made.colors.is_empty();
     made.colors.iter_mut().for_each(|c| *c = paper.lerp(*c, f64::from(shown)));
     made
+}
+
+/// Why strokes can't be judged by their colours, if they can't.
+fn more_than_a_colour(strokes: &[LineStroke]) -> Option<&'static str> {
+    if strokes.iter().any(|s| s.markers.is_some() || s.arrow.is_some()) {
+        return Some("marks or arrows are drawn along it");
+    }
+    strokes.iter().any(|s| s.gradient.is_some()).then_some("its colour changes along the line")
 }
 
 /// A layer's strokes or fills in the order they are drawn: by their levels where it draws in those.
@@ -678,13 +687,13 @@ fn touching(l: &Layer, class_of: &[u32], pairs: &mut [Pair]) -> Result<bool, Str
     let ds = &l.dataset;
     let wanted: HashSet<usize> = pairs.iter().flat_map(|p| [p.a, p.b]).collect();
     let mut left: HashMap<(usize, usize), usize> = pairs.iter().enumerate().map(|(at, p)| ((p.a, p.b), at)).collect();
-    let (mut areas, mut all) = (Vec::new(), true);
+    let (mut areas, mut all, most) = (Vec::new(), true, most_areas());
     for (row, class) in class_of.iter().enumerate() {
         if row.is_multiple_of(LOOK_EVERY) {
             progress::check().map_err(|e| e.to_string())?;
         }
         let Some(class) = usize::try_from(*class).ok().filter(|c| wanted.contains(c)) else { continue };
-        if areas.len() == MOST_AREAS {
+        if areas.len() == most {
             all = false;
             break;
         }
