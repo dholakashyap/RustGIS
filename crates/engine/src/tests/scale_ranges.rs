@@ -374,6 +374,63 @@ fn features_all_at_one_place_have_no_readable_scale() {
 }
 
 #[test]
+fn coordinates_that_are_no_numbers_are_counted() {
+    let mut s = country();
+    let mut trees: Vec<Coord> = grid(150, 25.0).map(|(x, y)| at(x, y)).collect();
+    let (clean, bad) = (trees.clone(), Coord::new(f64::NAN, 0.0));
+    trees.extend([bad, bad, bad]);
+    s.map_mut().add_dataset(layer("clean", GeometryType::Point, [Geometry::MultiPoint(clean)]));
+    s.map_mut().add_dataset(layer("trees", GeometryType::Point, [Geometry::MultiPoint(trees)]));
+    let (clean, row) = (one(&mut s, "clean"), one(&mut s, "trees"));
+    assert_eq!(row["suggested"], clean["suggested"]);
+    let note = "; 3 points of features have a coordinate that is not a number and were not counted";
+    assert!(row["reason"].as_str().unwrap().contains(note) && !clean["reason"].as_str().unwrap().contains("number"), "{row}");
+    let street = |(x, y): (f64, f64)| Geometry::Line(vec![vec![at(x, y), at(x + 120.0, y)]]);
+    let broken = Geometry::Line(vec![vec![at(0.0, 0.0), bad, at(120.0, 0.0), at(240.0, 0.0)]]);
+    s.map_mut().add_dataset(layer("streets", GeometryType::Polyline, grid(100, 120.0).map(street).chain([broken])));
+    let row = one(&mut s, "streets");
+    assert!(
+        row["reason"].as_str().unwrap().ends_with("; 2 line segments have a coordinate that is not a number and were not counted"),
+        "{row}"
+    );
+    // A feature that is nowhere isn't one that sampling left out.
+    let wells = grid(100, 25.0).map(|(x, y)| Geometry::Point(at(x, y))).chain([Geometry::Point(bad)]);
+    s.map_mut().add_dataset(layer("wells", GeometryType::Point, wells));
+    let row = one(&mut s, "wells");
+    let reason = row["reason"].as_str().unwrap();
+    assert!(reason.ends_with("; 1 of the 10001 features have no place on the globe and were not counted"), "{row}");
+    assert!(!reason.contains("measured from"), "{row}");
+}
+
+#[test]
+fn a_range_that_is_not_needed_is_said_to_be_there() {
+    let mut s = country();
+    s.run("map.setScaleRanges", &json!({"ranges": [{"layer": "outline", "min": 50_000}]})).unwrap();
+    let row = suggest(&mut s, json!({"layers": "outline", "replace": true})).remove(0);
+    assert_eq!((&row["status"], &row["min"]), (&json!("always"), &json!(50_000.0)), "{row}");
+    assert!(
+        row["reason"].as_str().unwrap().ends_with("; it doesn't need the range it has: min and max set to null take that off"),
+        "{row}"
+    );
+    s.run("map.setScaleRanges", &json!({"ranges": [{"layer": "outline", "min": null, "max": null}]})).unwrap();
+    let row = suggest(&mut s, json!({"layers": "outline", "replace": true})).remove(0);
+    assert!(row["status"] == "always" && !row["reason"].as_str().unwrap().contains("range"), "{row}");
+}
+
+#[test]
+fn a_map_whose_extent_is_not_all_known_says_so() {
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_dataset(layer("lots", GeometryType::Polygon, grid(30, 40.0).map(|(x, y)| square(x, y, 13.0))));
+    assert_eq!(one(&mut s, "lots")["reason"], "its features can be told apart with the whole map in the window");
+    // One read in place whose source hasn't said how far it reaches.
+    let id = s.map_mut().add_dataset(layer("wells", GeometryType::Point, [Geometry::Point(at(0.0, 0.0))]));
+    s.map_mut().layer_mut(id).unwrap().source = Some(Default::default());
+    let row = one(&mut s, "lots");
+    let note = "; how far 1 of the map's layers read in place reach isn't known, so the whole map may be wider";
+    assert!(row["status"] == "always" && row["reason"].as_str().unwrap().ends_with(note), "{row}");
+}
+
+#[test]
 fn a_layer_read_in_place_counts_what_its_query_keeps() {
     let mut s = country();
     let ds = layer("wells", GeometryType::Point, grid(100, 25.0).map(|(x, y)| Geometry::Point(at(x, y))));

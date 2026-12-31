@@ -120,20 +120,29 @@ impl Job {
 
     /// The scale the whole map is seen at in [`WINDOW`]: a layer readable there needs no range. It may
     /// read every feature, so it is worked out with the answer, not where the command is asked.
-    fn whole(&self) -> Result<f64, String> {
-        let mut all = Extent::EMPTY;
+    fn whole(&self) -> Result<Whole, String> {
+        let (mut all, mut partly) = (Extent::EMPTY, 0);
         for l in &self.layers {
             progress::check().map_err(|e| e.to_string())?;
             // One not found yet is a look at every row, which Cancel stops too. An image and most
             // sources know theirs.
             let known = l.is_raster() || l.source.as_ref().and_then(|s| s.info()).is_some_and(|i| !i.extent.is_empty());
             let e = if known { l.extent() } else { l.dataset.lonlat_extent_checked().map_err(|e| e.to_string())? };
+            // Of one read in place that doesn't, only what was read for the view is here.
+            partly += usize::from(!known && l.is_streamed());
             if !e.is_empty() {
                 all = all.union(&e);
             }
         }
-        Ok(whole_scale(&all) * self.unit)
+        Ok(Whole { scale: whole_scale(&all) * self.unit, partly })
     }
+}
+
+/// The whole map, as [`Job::whole`] finds it.
+struct Whole {
+    scale: f64,
+    /// How many layers read in place reach further than is known.
+    partly: usize,
 }
 
 /// The scale an extent in longitude/latitude fits [`WINDOW`] at.
@@ -167,7 +176,10 @@ fn answer(job: &Job) -> CmdResult {
     progress::begin(job.layers.iter().filter(asked).count());
     let whole = job.whole()?;
     for l in job.layers.iter().filter(asked) {
-        let found = verdict(job, whole, l)?;
+        let mut found = verdict(job, &whole, l)?;
+        if found.status == "always" && (l.min_scale.is_some() || l.max_scale.is_some()) {
+            found.reason.push_str("; it doesn't need the range it has: min and max set to null take that off");
+        }
         rows.push(json!({
             "layer": l.name,
             "layerId": l.id,
@@ -197,7 +209,7 @@ impl Verdict {
     }
 }
 
-fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
+fn verdict(job: &Job, whole: &Whole, l: &Layer) -> Result<Verdict, String> {
     if (l.min_scale.is_some() || l.max_scale.is_some()) && !job.replace {
         return Ok(Verdict::without("kept", "it has a range already"));
     }
@@ -232,18 +244,30 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
     // ladder before it is the one to draw it from.
     let total = found.marks.max(if l.is_streamed() { stated(l, found.features) } else { 0.0 });
     let mut notes = String::new();
-    match (l.is_streamed(), measured < found.features) {
-        (true, true) => {
-            let read = found.features;
-            notes.push_str(&format!("; it is read in place, so only {measured} of the {read} features read for the view were measured"));
+    let (looked_at, all) = (found.looked_at, found.features);
+    match (l.is_streamed(), found.every_feature) {
+        (true, false) => {
+            notes.push_str(&format!("; it is read in place, so only {looked_at} of the {all} features read for the view were measured"));
         }
-        (true, false) => notes.push_str("; it is read in place, so only the features read for the view were measured"),
-        (false, true) => notes.push_str(&format!("; measured from {measured} of its {} features", found.features)),
-        (false, false) => {}
+        (true, true) => notes.push_str("; it is read in place, so only the features read for the view were measured"),
+        (false, false) => notes.push_str(&format!("; measured from {looked_at} of its {all} features")),
+        (false, true) => {}
     }
     let cells = thousands(MOST_CELLS as f64);
     // The cells see only what was measured, so these are parts of that and not of the whole layer.
     let sampled = |of_all: bool| if of_all { "" } else { "sampled " };
+    if measured < looked_at {
+        let (out, sampled) = (looked_at - measured, sampled(found.every_feature));
+        notes.push_str(&format!("; {out} of the {looked_at} {sampled}features have no place on the globe and were not counted"));
+    }
+    if found.no_place > 0 {
+        let (out, sampled) = (found.no_place, sampled(found.every_feature));
+        notes.push_str(&format!("; {out} {sampled}points of features have a coordinate that is not a number and were not counted"));
+    }
+    if found.no_length > 0 {
+        let (out, sampled) = (found.no_length, sampled(found.every_feature));
+        notes.push_str(&format!("; {out} {sampled}line segments have a coordinate that is not a number and were not counted"));
+    }
     if let Some((kept, of)) = found.thinned {
         let sampled = sampled(found.every_feature);
         notes.push_str(&format!("; its crowding was measured from {kept} of the {of} {sampled}places"));
@@ -283,7 +307,7 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
             reason.push_str(NO_SIZE);
             ("unknown", None)
         }
-        Some(limit) if limit.scale < whole => {
+        Some(limit) if limit.scale < whole.scale => {
             let scale = LADDER.iter().rev().find(|s| **s <= limit.scale).copied();
             reason.push_str(&limit.reason);
             if scale.is_none() {
@@ -302,6 +326,11 @@ fn verdict(job: &Job, whole: f64, l: &Layer) -> Result<Verdict, String> {
             } else {
                 "its features can be told apart with the whole map in the window"
             });
+            if total > CROWD && whole.partly > 0 {
+                let n = whole.partly;
+                reason
+                    .push_str(&format!("; how far {n} of the map's layers read in place reach isn't known, so the whole map may be wider"));
+            }
             ("always", None)
         }
     };
@@ -330,11 +359,16 @@ struct Limit {
 /// What was measured of a layer's features.
 #[derive(Default)]
 struct Measured {
-    /// How many are drawn and have a shape, and how many of those were looked at.
+    /// How many are drawn and have a shape, and how many of those were measured.
     features: usize,
     measured: usize,
-    /// Whether all of them were looked at, not every second, third and so on.
+    /// How many of them were gone over, with those that turned out to have no place on the globe.
+    looked_at: usize,
+    /// Whether that is all of them, not every second, third and so on.
     every_feature: bool,
+    /// Points of multipoints, and line segments, left out as a coordinate isn't a number.
+    no_place: usize,
+    no_length: usize,
     /// How many places they are drawn at: more than one for a feature of many points or lines, and
     /// none for a line of no length.
     marks: f64,
@@ -468,14 +502,17 @@ struct Places {
     kept: Vec<Coord>,
     every: usize,
     all: usize,
+    /// How many more were given with a coordinate that isn't a number.
+    bad: usize,
 }
 
 impl Places {
     fn add(&mut self, c: Coord) -> Result<(), String> {
+        look(self.all + self.bad)?;
         if !(c.x.is_finite() && c.y.is_finite()) {
+            self.bad += 1;
             return Ok(());
         }
-        look(self.all)?;
         if self.all.is_multiple_of(self.every) {
             if self.kept.len() == MOST_PLACES {
                 let mut nth = 0usize;
@@ -563,8 +600,9 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
     let mut found = Measured { features: sample.count()?, ..Default::default() };
     sample.step = found.features.div_ceil(MOST_MEASURED).max(1);
     found.every_feature = sample.step == 1;
+    found.looked_at = found.features.div_ceil(sample.step);
     let mut sizes: Vec<f64> = Vec::new();
-    let mut places = Places { kept: Vec::new(), every: 1, all: 0 };
+    let mut places = Places { kept: Vec::new(), every: 1, all: 0, bad: 0 };
     let (mut points, mut lines) = (0usize, 0usize);
     sample.each(|g, e| {
         found.measured += 1;
@@ -592,6 +630,7 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
         Ok(())
     })?;
     found.marks = places.all as f64 * sample.step as f64;
+    found.no_place = places.bad;
     found.thinned = (places.every > 1).then_some((places.kept.len(), places.all));
     found.points = points * 2 > found.measured;
     if !sizes.is_empty() {
@@ -624,6 +663,8 @@ fn measure(ds: &Dataset, drawn: Option<&[bool]>, unit: f64) -> Result<Result<Mea
                     found.segments += 1;
                     found.length += length;
                     found.coarse += usize::from(cells.add_segment(from, to, length)?);
+                } else {
+                    found.no_length += 1;
                 }
             }
             Ok(())
