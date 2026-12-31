@@ -435,12 +435,14 @@ layer.orderClasses={"layer":"Hazard","by":"name"}
 
 **Roads by Type** draws a line layer of roads as a road map. The Symbology pane has the button when
 the layer has road types in a field `highway` (OpenStreetMap), `class` (Overture Maps) or `fclass`
-(Geofabrik); in a layer of more than 100,000 features it looks at every second (or third, and so on).
-Each type gets its width and colour, the larger roads a casing, cycleways,
+(Geofabrik); in a large layer it can take a moment to appear, as the features are looked at in the
+background. Reading the types shows its progress and can be cancelled. Each type gets its width and colour, the larger roads a casing, cycleways,
 paths and tracks dashes, and the more important road is drawn on top where two cross. `motorway_link`
 and the other links go with their road, as one legend entry. The palettes are **Classic**, **Quiet
 Greys** for roads that are only context, and **Night** for a dark basemap. Types it doesn't know are
-drawn as `<all other values>`, and a notice names them (of a layer read in place, those in the view). The result is ordinary Unique Values: change
+drawn as `<all other values>`, and a notice names them (of a layer read in place, those in the view).
+A width by field and expressions for the stroke's colour or width would draw over the classes, so they
+are removed, and a notice says so; Undo brings them back. The result is ordinary Unique Values: change
 a class's colour or width there, and its casing with **Strokes for**. It classes the types in the
 layer now; of a layer read in place, all types it knows. By command, `field` names another field with
 OpenStreetMap's values:

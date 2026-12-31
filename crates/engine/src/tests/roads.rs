@@ -27,6 +27,10 @@ fn layer(s: &Session) -> &rustgis_map::Layer {
     s.map().layer_by_name("roads").unwrap()
 }
 
+fn offered(l: &rustgis_map::Layer) -> bool {
+    crate::cmd::roads::has_road_types(l).unwrap()
+}
+
 /// Class values with their legend label, in the order listed.
 fn labels(s: &Session) -> Vec<(String, String)> {
     let Renderer::Unique { classes, class_labels, .. } = &layer(s).renderer else { panic!("not Unique Values") };
@@ -104,17 +108,24 @@ fn a_road_is_drawn_over_a_lesser_one_and_every_casing_under_all_lines() {
 #[test]
 fn the_style_is_offered_where_it_works() {
     let mut s = roads("highway", &["path", "A", "B"]);
-    assert!(crate::cmd::roads::has_road_types(layer(&s)));
+    assert!(offered(layer(&s)));
     // Neither the menu nor the command counts what the definition query leaves out.
     s.run("layer.definitionQuery", &json!({"layer": "roads", "where": "highway <> 'path'"})).unwrap();
-    assert!(!crate::cmd::roads::has_road_types(layer(&s)));
+    assert!(!offered(layer(&s)));
     assert!(s.run("layer.styleRoads", &json!({})).is_err());
     // A road type counts wherever it is.
     let mut late = vec!["raceway"; 150];
     late.push("primary");
-    assert!(crate::cmd::roads::has_road_types(layer(&roads("highway", &late))));
+    assert!(offered(layer(&roads("highway", &late))));
+    // Also the only one of 100,001, and where a query keeps nothing else.
+    let mut one = vec!["raceway"; 100_001];
+    one[1] = "primary";
+    let mut s = roads("highway", &one);
+    assert!(offered(layer(&s)));
+    s.run("layer.definitionQuery", &json!({"layer": "roads", "where": "highway = 'primary'"})).unwrap();
+    assert!(offered(layer(&s)));
     let none = roads("highway", &[]);
-    assert!(!crate::cmd::roads::has_road_types(layer(&none)));
+    assert!(!offered(layer(&none)));
 }
 
 #[test]
@@ -149,6 +160,133 @@ fn a_layer_read_in_place_says_what_was_not_looked_at() {
 }
 
 #[test]
+fn a_type_of_a_layer_read_in_place_is_listed_once_however_it_is_written() {
+    let mut s = roads("class", &["Motorway", "primary"]);
+    let path = std::env::temp_dir().join(format!("rustgis-6288-{}-written.geojson", std::process::id()));
+    rustgis_data::io::write_path(&layer(&s).dataset, &path).unwrap();
+    let handle = rustgis_data::source::open_path(&path, None).unwrap();
+    let id = s.map_mut().add_streamed("streets", rustgis_map::source::SourceLayer::from_path(path.to_str().unwrap(), None, handle));
+    std::fs::remove_file(path).ok();
+    s.map_mut().layer_mut(id).unwrap().dataset = layer(&s).dataset.clone();
+    let out = s.run("layer.styleRoads", &json!({"layer": id})).unwrap();
+    assert_eq!(out["classes"][0], json!({"label": "Motorway", "values": ["Motorway", "motorway_link"]}), "{out}");
+}
+
+#[test]
+fn however_many_values_there_are_only_some_are_kept() {
+    // Eleven ways to write a motorway where ten are kept, and more unknown values than are counted.
+    let mut values: Vec<String> = (0..11).map(|n| format!("{}motorway", " ".repeat(n))).collect();
+    values.push(format!("{}motorway", " ".repeat(10)));
+    values.extend((0..100).map(|n| format!("{}{n:03}", "x".repeat(100))));
+    let run = |values: &[String]| {
+        let mut s = roads("highway", &values.iter().map(String::as_str).collect::<Vec<_>>());
+        let mark = s.notice_mark();
+        let out = s.run("layer.styleRoads", &json!({})).unwrap();
+        (out, s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>())
+    };
+    let (out, said) = run(&values);
+    assert_eq!(out["classes"][0]["values"].as_array().unwrap().len(), 10, "{out}");
+    assert_eq!((&out["otherCount"], out.get("otherCountIsLeast")), (&json!(100), None), "{out}");
+    assert!(out["other"].as_array().unwrap().iter().all(|v| v.as_str().unwrap().chars().count() == 61), "{out}");
+    assert!(said.iter().any(|t| t.contains("100 road type(s) it doesn't know are drawn as")), "{said:?}");
+    assert!(said.iter().any(|t| t.contains("2 feature(s) are drawn as") && t.contains("in more than 10 ways")), "{said:?}");
+    values.push("another".into());
+    let (out, said) = run(&values);
+    assert_eq!((&out["otherCount"], &out["otherCountIsLeast"]), (&json!(100), &json!(true)), "{out}");
+    assert!(said.iter().any(|t| t.contains("more than 100 road types it doesn't know")), "{said:?}");
+}
+
+#[test]
+fn a_width_and_colour_by_other_means_give_way_to_the_road_types() {
+    let mut s = roads("highway", &["motorway", "path"]);
+    let id = layer(&s).id;
+    s.map_mut().layer_mut(id).unwrap().size_by = Some(rustgis_map::symbol_by::SizeBy {
+        field: "lanes".into(),
+        min: 0.0,
+        max: 8.0,
+        min_size: 9.0,
+        max_size: 12.0,
+        scaling: rustgis_map::symbol_by::SizeScaling::Radius,
+    });
+    s.run("layer.symbolBy", &json!({"layer": id, "stroke": "'#00FF00'", "strokeWidth": "7 + 1"})).unwrap();
+    let before = (layer(&s).size_by.clone(), layer(&s).symbol_by.clone());
+    let (depth, mark) = (s.undo_depth(), s.notice_mark());
+    s.run("layer.styleRoads", &json!({})).unwrap();
+    let drawn = |s: &Session, row: usize| {
+        let sym = layer(s).styler(None).symbol(row);
+        (sym.stroke, sym.stroke_width)
+    };
+    let classic = rustgis_map::Rgba::rgb;
+    assert_eq!(drawn(&s, 0), (classic(0xD6, 0x54, 0x4B), 4.2));
+    assert_eq!(drawn(&s, 1), (classic(0x8B, 0x69, 0x4C), 0.9));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(
+        said.len() == 1 && ["'lanes'", "'#00FF00'", "7 + 1", "Undo brings it back"].iter().all(|part| said[0].contains(part)),
+        "{said:?}"
+    );
+    assert_eq!(s.undo_depth(), depth + 1);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!((layer(&s).size_by.clone(), layer(&s).symbol_by.clone()), before);
+    assert_eq!(drawn(&s, 0), (classic(0, 0xFF, 0), 8.0));
+}
+
+/// The desktop reads the types on a thread of its own, which Cancel stops, and lands them only on
+/// the features they were read from.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_layer_is_read_off_the_window_thread_and_a_cancelled_read_changes_nothing() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let mut s = roads("highway", &["primary", "path"].repeat(10_000));
+    s.statistics_need_read_ahead(true);
+    let state = |s: &Session| (layer(s).renderer.clone(), layer(s).stroke_levels, s.undo_depth());
+    let before = state(&s);
+    let p = json!({"layer": "roads"});
+    let e = s.run("layer.styleRoads", &p).unwrap_err();
+    assert!(e.contains("background read queue"), "{e}");
+    // Stopped some way into the features.
+    let control = Control::cancelled_at_look(12);
+    let read = read_ahead(&mut s, "layer.styleRoads", &p).unwrap();
+    assert!(read.reads());
+    let landed = read.run(&control).and_then(|read| read_land(&mut s, read));
+    assert!(landed.is_err() && control.looked() >= 12, "{landed:?}");
+    let (done, all) = control.progress().unwrap();
+    assert!(all == 20_000 && (1..all).contains(&done), "{done} of {all}");
+    assert_eq!(state(&s), before);
+    // Changed while it was read.
+    let read = read_ahead(&mut s, "layer.styleRoads", &p).unwrap().run(&Control::new()).unwrap();
+    let id = layer(&s).id;
+    s.map_mut().layer_mut(id).unwrap().dataset.features.set_value(0, 1, Cell::Text("track".into()));
+    let e = read_land(&mut s, read).unwrap_err();
+    assert!(e.contains("the layer changed"), "{e}");
+    assert_eq!(state(&s), before);
+    let read = read_ahead(&mut s, "layer.styleRoads", &p).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(read_land(&mut s, read).unwrap()["classes"].as_array().unwrap().len(), 3);
+    assert_eq!(s.undo_depth(), before.2 + 1);
+}
+
+/// A script's line reads the types with the script, off the window's thread.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_script_reads_the_types_off_the_window_thread() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let mut s = roads("highway", &["primary", "path", "raceway"]);
+    s.statistics_need_read_ahead(true);
+    let (id, before) = (layer(&s).id, serde_json::to_string(&layer(&s).renderer).unwrap());
+    let p =
+        json!({"script": format!("layer.styleRoads {{\"layer\": {id}}}\nlayer.styleRoads {{\"layer\": {id}, \"palette\": \"night\"}}")});
+    let read = read_ahead(&mut s, "script.run", &p).unwrap().run(&Control::cancelled_once_started());
+    assert!(read.and_then(|read| read_land(&mut s, read)).is_err());
+    assert_eq!((serde_json::to_string(&layer(&s).renderer).unwrap(), s.undo_depth()), (before.clone(), 0));
+    let read = read_ahead(&mut s, "script.run", &p).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(serde_json::to_string(&layer(&s).renderer).unwrap(), before);
+    let ran = read_land(&mut s, read).unwrap();
+    assert_eq!((&ran["ran"][1]["result"]["palette"], &ran["ran"][1]["result"]["otherCount"]), (&json!("night"), &json!(1)), "{ran}");
+    assert_eq!((labels(&s).len(), s.undo_depth()), (2, 1));
+}
+
+#[test]
 fn a_layer_without_road_types_is_refused_and_left_as_it_was() {
     let mut s = roads("kind", &["motorway"]);
     let before = (serde_json::to_string(&s.project).unwrap(), s.undo_depth());
@@ -164,8 +302,8 @@ fn a_layer_without_road_types_is_refused_and_left_as_it_was() {
     // A field of that name with something else in it isn't one of road types.
     let mut s = roads("class", &["A", "B"]);
     assert!(s.run("layer.styleRoads", &json!({})).is_err());
-    assert!(!crate::cmd::roads::has_road_types(layer(&s)));
-    assert!(crate::cmd::roads::has_road_types(layer(&roads("class", &["A", "primary"]))));
+    assert!(!offered(layer(&s)));
+    assert!(offered(layer(&roads("class", &["A", "primary"]))));
     let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![Field::new("highway", FieldType::Text)]);
     let c = Coord::new;
     ds.push(

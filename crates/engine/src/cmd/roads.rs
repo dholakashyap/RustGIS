@@ -4,15 +4,20 @@
 //! It writes an ordinary Unique Values renderer with strokes of its own for each class, so all of
 //! it can be edited afterwards and nothing new goes into the project file.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{BuildHasher, RandomState};
 
-use rustgis_data::GeometryType;
+use rustgis_data::{GeometryType, progress};
 use rustgis_map::symbology::{Dash, LineCap, LineStroke, OTHER_VALUES};
 use rustgis_map::{Layer, Ramp, Renderer, Rgba, Symbol};
 use serde_json::{Value, json};
 
 use super::{field_param, layer::end_no_fill_for_new_renderer, need_feature_layer, ps};
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::notice_text::NoticeText;
+use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
+
+const NAME: &str = "layer.styleRoads";
+const TITLE: &str = "Roads by Type";
 
 /// The fields road types are looked for in when none is named: OpenStreetMap's, Overture Maps' and
 /// Geofabrik's.
@@ -21,9 +26,23 @@ const FIELDS: [&str; 3] = ["highway", "class", "fclass"];
 /// The most values it doesn't know that the answer names.
 const MOST_NAMED: usize = 50;
 
-/// The most features looked at for a road type before the style is offered. Of a layer with more,
-/// every nth is.
-const MOST_LOOKED_AT: usize = 100_000;
+/// The most different values it doesn't know that are counted. Of each only a hash is kept.
+const MOST_COUNTED: usize = if cfg!(test) { 100 } else { 100_000 };
+
+/// The most ways of writing a class's values that get a class of their own.
+const MOST_SPELLINGS: usize = if cfg!(test) { 10 } else { 100 };
+
+/// How many of them the notice names.
+const NAMED_IN_NOTICE: usize = 5;
+
+/// The most characters of a value it doesn't know that are named.
+const MOST_CHARS: usize = 60;
+
+/// The longest text, in bytes, that can be a road type.
+const LONGEST_TYPE: usize = 64;
+
+/// Cancel is looked at every this many features.
+const LOOK_EVERY: usize = 1024;
 
 /// How much wider a casing is than the line on it, in points.
 const CASING: f32 = 1.6;
@@ -135,18 +154,29 @@ fn palettes() -> impl Iterator<Item = &'static str> {
 }
 
 pub(super) fn command() -> C {
-    C::new("layer.styleRoads", "Roads by Type", "Style › Drawing", style)
+    C::new(NAME, TITLE, "Style › Drawing", style)
         .roles(&[])
         .effects(crate::policy::Effects::NONE)
+        .scoped_read(crate::ScopedRead::Native)
+        .read_ahead(TITLE, true, |s, p, _| Ok(ahead(s, p).into()))
+        .on_a_copy(OnACopy::UnlessItTouchesFiles)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?: name|id (a line layer), "field"?: text (the field of road types, with OpenStreetMap's values such as motorway and residential; none: highway (OpenStreetMap), class (Overture Maps) or fclass (Geofabrik), the first that has some), "palette"?: "classic" (default) | "quiet" (greys, for roads that are only context) | "night" (for a dark basemap)} → {field, palette, classes: [{"label", "values": [text]}] (the most important first: drawn on top), other: [text] (values it doesn't know, at most 50 named: drawn as <all other values>), otherCount: how many of them there are, in the features read for the view when it is read in place}; it makes Unique Values classes with strokes of their own, which can be edited like any others"#,
+            r#"{"layer"?: name|id (a line layer), "field"?: text (the field of road types, with OpenStreetMap's values such as motorway and residential; none: highway (OpenStreetMap), class (Overture Maps) or fclass (Geofabrik), the first that has some), "palette"?: "classic" (default) | "quiet" (greys, for roads that are only context) | "night" (for a dark basemap)} → {field, palette, classes: [{"label", "values": [text]}] (the most important first: drawn on top), other: [text] (values it doesn't know, at most 50 named, each up to 60 characters: drawn as <all other values>), otherCount: how many of them there are, in the features read for the view when it is read in place, otherCountIsLeast: true when there are more than the 100000 counted}; it makes Unique Values classes with strokes of their own, which can be edited like any others, and removes a width by field (layer.sizeBy) and stroke expressions (layer.symbolBy) of the layer, which would draw over them"#,
         )
+}
+
+/// A value of the field as [`ROADS`] has it, however it is written.
+fn plain(value: &str) -> String {
+    value.trim().to_ascii_lowercase().replace([' ', '-'], "_")
 }
 
 /// The place in [`ROADS`] of a value of the field, however it is written.
 fn class_of(value: &str) -> Option<usize> {
-    let plain = value.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    if value.len() > LONGEST_TYPE {
+        return None;
+    }
+    let plain = plain(value);
     ROADS.iter().position(|r| r.values.contains(&plain.as_str()))
 }
 
@@ -158,23 +188,27 @@ pub fn road_fields(l: &Layer) -> Vec<usize> {
 /// Whether the features drawn of a layer have a road type in one of the usual fields, or it has such
 /// a field and none of its features has been read yet: whether the app should offer the style.
 ///
-/// It stops at the first road type. Without one it looks at up to [`MOST_LOOKED_AT`] features, some
-/// milliseconds on the thread that asks, so the app keeps the answer while the layer is the same.
-pub fn has_road_types(l: &Layer) -> bool {
-    let features = &l.dataset.features;
+/// It stops at the first road type, but without one it looks at every feature: the app asks on a
+/// thread of its own. It stops on Cancel ([`progress::check`]).
+pub fn has_road_types(l: &Layer) -> rustgis_data::Result<bool> {
     let fields = road_fields(l);
     if fields.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let kept = l.query_rows(&l.dataset);
-    let drawn = |row: &usize| kept.as_ref().is_none_or(|k| k.get(*row).copied().unwrap_or(false));
-    let count = kept.as_ref().map_or(features.len(), |k| k.iter().filter(|k| **k).count());
-    let step = count.div_ceil(MOST_LOOKED_AT).max(1);
-    let road = |row: usize| {
-        let Some(row) = features.row(row) else { return false };
-        fields.iter().any(|field| row.get(*field).is_some_and(|v| class_of(&v.to_string()).is_some()))
-    };
-    unread(l) || (0..features.len()).filter(drawn).step_by(step).any(road)
+    if unread(l) {
+        return Ok(true);
+    }
+    let kept = l.query_rows_with_checked(&l.dataset, &rustgis_data::query::Env::default())?;
+    for (row, feature) in l.dataset.features.rows().enumerate() {
+        if row % LOOK_EVERY == 0 {
+            progress::check()?;
+        }
+        let drawn = kept.as_ref().is_none_or(|k| k.get(row).copied().unwrap_or(false));
+        if drawn && fields.iter().any(|field| feature.get(*field).is_some_and(|v| class_of(&v.to_string()).is_some())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether nothing of a layer read in place is here yet: a field's name has to do then.
@@ -182,30 +216,70 @@ fn unread(l: &Layer) -> bool {
     l.is_streamed() && l.dataset.features.is_empty()
 }
 
-/// The values of a layer's field, as its features have them.
+/// The values of a layer's field, as its features have them. However many there are, it keeps at
+/// most [`MOST_SPELLINGS`] short texts for each of [`ROADS`], [`MOST_NAMED`] others cut to
+/// [`MOST_CHARS`], and [`MOST_COUNTED`] hashes.
+#[derive(Clone)]
 struct Values {
     field: String,
     /// Those of each of [`ROADS`].
-    known: Vec<Vec<String>>,
-    unknown: Vec<String>,
+    known: Vec<BTreeSet<String>>,
+    /// Features whose road type is written in a way past [`MOST_SPELLINGS`].
+    misspelt: usize,
+    /// The first of the values it doesn't know, in order.
+    unknown: BTreeSet<String>,
+    unknown_count: usize,
+    /// There are more than were counted.
+    uncounted: bool,
 }
 
 impl Values {
-    fn of(l: &Layer, rows: &[bool], field: usize) -> Values {
+    fn of(l: &Layer, kept: Option<&[bool]>, field: usize) -> rustgis_data::Result<Values> {
         let mut found = Values {
             field: l.dataset.fields.get(field).map(|f| f.name.clone()).unwrap_or_default(),
-            known: vec![Vec::new(); ROADS.len()],
-            unknown: Vec::new(),
+            known: vec![BTreeSet::new(); ROADS.len()],
+            misspelt: 0,
+            unknown: BTreeSet::new(),
+            unknown_count: 0,
+            uncounted: false,
         };
-        let null = rustgis_data::Value::Null.to_string();
-        for value in l.dataset.unique_values(field, rows, usize::MAX) {
-            match class_of(&value).and_then(|i| found.known.get_mut(i)) {
-                Some(class) => class.push(value),
-                None if value != null && !value.trim().is_empty() => found.unknown.push(value),
-                None => {}
+        let (hasher, mut seen) = (RandomState::new(), HashSet::new());
+        let count = l.dataset.features.len();
+        progress::begin(count);
+        for (row, feature) in l.dataset.features.rows().enumerate() {
+            if row % LOOK_EVERY == 0 {
+                progress::step((count - row).min(LOOK_EVERY))?;
+            }
+            if kept.is_some_and(|k| !k.get(row).copied().unwrap_or(false)) {
+                continue;
+            }
+            let Some(value) = feature.get(field).filter(|v| !v.is_null()) else { continue };
+            let value = value.to_string();
+            if let Some(class) = class_of(&value).and_then(|i| found.known.get_mut(i)) {
+                if class.len() < MOST_SPELLINGS {
+                    class.insert(value);
+                } else if !class.contains(&value) {
+                    found.misspelt += 1;
+                }
+            } else if !value.trim().is_empty() {
+                let hash = hasher.hash_one(&value);
+                if seen.len() == MOST_COUNTED {
+                    found.uncounted |= !seen.contains(&hash);
+                } else if seen.insert(hash) {
+                    found.name(&value);
+                }
             }
         }
-        found
+        found.unknown_count = seen.len();
+        Ok(found)
+    }
+
+    /// Keeps a value it doesn't know, if it is among the first.
+    fn name(&mut self, value: &str) {
+        self.unknown.insert(short(value));
+        if self.unknown.len() > MOST_NAMED {
+            self.unknown.pop_last();
+        }
     }
 
     fn any(&self) -> bool {
@@ -216,38 +290,106 @@ impl Values {
     /// classes too, for when they come.
     fn complete(&mut self) {
         for (values, road) in self.known.iter_mut().zip(&ROADS) {
-            for v in road.values {
-                if !values.iter().any(|known| known == v) {
-                    values.push((*v).to_string());
-                }
-            }
+            let here: Vec<String> = values.iter().map(|v| plain(v)).collect();
+            values.extend(road.values.iter().filter(|v| !here.iter().any(|h| h == *v)).map(|v| (*v).to_string()));
         }
     }
 }
 
 /// The field to class by and its values: the one named, or the first of [`FIELDS`] with a road type.
-///
-/// It reads the field on the thread that asks, as `layer.symbology` does for Unique Values: one
-/// short text of each feature, without its shape, and only the distinct ones are kept.
+/// It goes over every feature, for each field it looks in.
 fn field_values(l: &Layer, given: Option<&str>) -> Result<Values, String> {
-    let rows = l.visible_rows();
     let nothing_read = unread(l);
-    if let Some(name) = given {
-        let field = l.dataset.field_index(name).ok_or_else(|| format!("no field named '{name}'"))?;
-        let values = Values::of(l, &rows, field);
+    let field = |name: &str| l.dataset.field_index(name);
+    let named = match given {
+        Some(name) => Some(field(name).ok_or_else(|| format!("no field named '{name}'"))?),
+        None => None,
+    };
+    let kept = l.query_rows_with_checked(&l.dataset, &rustgis_data::query::Env::default()).map_err(|e| e.to_string())?;
+    let read = |field: usize| Values::of(l, kept.as_deref(), field).map_err(|e| e.to_string());
+    if let Some(field) = named {
+        let values = read(field)?;
         if values.any() || nothing_read {
             return Ok(values);
         }
         return Err(format!("no feature of {} has a road type such as motorway or residential in '{}'", l.name, values.field));
     }
-    for name in FIELDS {
-        let Some(field) = l.dataset.field_index(name) else { continue };
-        let values = Values::of(l, &rows, field);
+    for field in road_fields(l) {
+        let values = read(field)?;
         if values.any() || nothing_read {
             return Ok(values);
         }
     }
     Err(format!("{} has no road types in a field named {}: name the field that has them (\"field\")", l.name, FIELDS.join(", ")))
+}
+
+/// The road types read for the command on a thread of its own, and what they were read from.
+struct Ahead {
+    layer: Layer,
+    field: Option<String>,
+    values: Result<Values, String>,
+    /// Keeps the rows read in Undo's memory budget while the read holds them.
+    _retained: crate::undo_memory::ReadRows,
+}
+
+impl Ahead {
+    /// Whether `l` still has the features it read, so that its answer holds.
+    fn holds(&self, l: &Layer) -> bool {
+        let (then, now) = (&self.layer.dataset, &l.dataset);
+        then.fields == now.fields
+            && then.features.shares(&now.features)
+            && then.held_in == now.held_in
+            && self.layer.definition_query == l.definition_query
+    }
+}
+
+fn key(id: u32) -> String {
+    format!("{NAME}:{id}")
+}
+
+/// Reads the road types off the desktop's frame. A request the command refuses reads nothing.
+fn ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    let given = field_param(p, "field").ok()?.map(str::to_string);
+    let id = s.layer_id(p).ok()?;
+    let layer = s.map().layer(id).filter(|l| !refuses(l))?.clone();
+    let looked_in = given.as_deref().map_or_else(|| road_fields(&layer), |name| layer.dataset.field_index(name).into_iter().collect());
+    if looked_in.is_empty() {
+        return None;
+    }
+    let retained = s.undo_memory.readers().retain(layer.dataset.features.pieces().collect());
+    Some(super::reads::ahead(TITLE, key(id), move || {
+        let values = field_values(&layer, given.as_deref());
+        Ahead { layer, field: given, values, _retained: retained }
+    }))
+}
+
+/// Whether the layer isn't one of lines.
+fn refuses(l: &Layer) -> bool {
+    l.geometry_type() != GeometryType::Polyline || l.graphics || l.is_raster()
+}
+
+/// Removes what would draw over the classes' widths and colours: a width by a field and the stroke's
+/// expressions. What was removed, for the notice.
+fn end_overrides(l: &mut Layer) -> Vec<NoticeText> {
+    let mut ended = Vec::new();
+    if let Some(by) = l.size_by.take() {
+        ended.push(NoticeText::format("its width by '{field}'", [("field", by.field.into())]));
+    }
+    if let Some(text) = l.symbol_by.stroke.take() {
+        ended.push(NoticeText::format("its stroke colour by the expression {expression}", [("expression", short(&text).into())]));
+    }
+    if let Some(text) = l.symbol_by.stroke_width.take() {
+        ended.push(NoticeText::format("its stroke width by the expression {expression}", [("expression", short(&text).into())]));
+    }
+    ended
+}
+
+/// A text cut to [`MOST_CHARS`].
+fn short(text: &str) -> String {
+    match text.char_indices().nth(MOST_CHARS) {
+        Some((end, _)) => format!("{}…", text.get(..end).unwrap_or_default()),
+        None => text.to_string(),
+    }
 }
 
 fn rgb([r, g, b]: [u8; 3]) -> Rgba {
@@ -301,46 +443,108 @@ fn style(s: &mut Session, p: &Value) -> CmdResult {
     }
     .ok_or_else(|| format!("palette is one of {}", palettes().collect::<Vec<_>>().join(", ")))?;
     let id = s.layer_id(p)?;
+    let ahead = super::reads::take::<Ahead>(s, &key(id));
+    // A script's line takes what was read for it while the script ran on a copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    let ahead = match ahead {
+        Some(ahead) => Some(ahead),
+        None => super::gp::take_read::<Ahead>(s, NAME, p)?,
+    };
     let l = s.map().layer(id).ok_or("no such layer")?;
-    if l.geometry_type() != GeometryType::Polyline || l.graphics || l.is_raster() {
+    if refuses(l) {
         return Err("this works on line layers".into());
     }
-    let mut values = field_values(l, given)?;
+    let values = match ahead {
+        Some(a) if a.field.as_deref() != given => return Err("the road types read were for another field: ask again".into()),
+        Some(a) if !a.holds(l) => return Err("the layer changed while its road types were read: ask again".into()),
+        Some(a) => a.values,
+        #[cfg(not(target_arch = "wasm32"))]
+        None if s.statistics_window_thread == Some(std::thread::current().id()) && !l.dataset.features.is_empty() => {
+            return Err(format!(
+                "reading the road types needs the desktop background read queue: run {NAME} directly, or in a script before the lines that open files"
+            ));
+        }
+        None => field_values(l, given),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) {
+        let retained = s.undo_memory.readers().retain(l.dataset.features.pieces().collect());
+        let read = Ahead { layer: l.clone(), field: given.map(str::to_string), values: values.clone(), _retained: retained };
+        super::gp::record_read(s, NAME, p, read);
+    }
+    let mut values = values?;
+    let l = s.map().layer(id).ok_or("no such layer")?;
     let (streamed, nothing_read) = (l.is_streamed(), unread(l));
     if streamed {
         values.complete();
     }
     let base = l.renderer.shared_symbol(Symbol::default_for(GeometryType::Polyline, id), GeometryType::Polyline);
     let renderer = renderer(&values, palette, base);
-    let name = l.name.clone();
+    let name = || NoticeText::from(l.name.clone());
+    let mut said = Vec::new();
+    let other = || NoticeText::from(OTHER_VALUES.to_string());
+    if nothing_read {
+        said.push(NoticeText::format(
+            "{layer}: none of its features has been read yet, so it isn't known whether '{field}' has road types: zoom to it to see. A value that isn't one is drawn as {other}",
+            [("layer", name()), ("field", values.field.clone().into()), ("other", other())],
+        ));
+    }
+    let count = values.unknown_count;
+    if count > 0 {
+        let named = values.unknown.iter().map(|v| NoticeText::format("'{value}'", [("value", v.clone().into())]));
+        let mut named = NoticeText::list(named.take(NAMED_IN_NOTICE));
+        let more = count.saturating_sub(NAMED_IN_NOTICE);
+        if more > 0 {
+            named = NoticeText::format("{list} and {count} more", [("list", named), ("count", more.to_string().into())]);
+        }
+        // Of a layer read in place, those elsewhere aren't counted.
+        let template = match (streamed, values.uncounted) {
+            (false, false) => "{layer}: {count} road type(s) it doesn't know are drawn as {other}: {named}",
+            (false, true) => "{layer}: more than {count} road types it doesn't know are drawn as {other}: {named}",
+            (true, false) => {
+                "{layer}: {count} road type(s) it doesn't know among the features read for the view are drawn as {other}: {named}"
+            }
+            (true, true) => {
+                "{layer}: more than {count} road types it doesn't know among the features read for the view are drawn as {other}: {named}"
+            }
+        };
+        let args = [("layer", name()), ("count", count.to_string().into()), ("other", other()), ("named", named)];
+        said.push(NoticeText::format(template, args));
+    }
+    if values.misspelt > 0 {
+        said.push(NoticeText::format(
+            "{layer}: {count} feature(s) are drawn as {other}, as their road type is written in more than {most} ways",
+            [
+                ("layer", name()),
+                ("count", values.misspelt.to_string().into()),
+                ("other", other()),
+                ("most", MOST_SPELLINGS.to_string().into()),
+            ],
+        ));
+    }
+    let name = name();
 
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let dropped = end_no_fill_for_new_renderer(l);
     l.renderer = renderer;
     // Casings join under the lines, and a road crosses over a lesser one.
     l.stroke_levels = true;
+    let ended = end_overrides(l);
     super::layer::notify_no_fill_dropped(s, dropped);
-    if nothing_read {
-        s.notify(
-            format!(
-                "{name}: none of its features has been read yet, so it isn't known whether '{}' has road types: zoom to it to see. A value that isn't one is drawn as {OTHER_VALUES}",
-                values.field
-            ),
-            false,
-        );
+    if !ended.is_empty() {
+        said.push(NoticeText::format(
+            "{layer}: removed {what}, which would draw over the road types' own; Undo brings it back",
+            [("layer", name), ("what", NoticeText::list(ended))],
+        ));
     }
-    let count = values.unknown.len();
-    if count > 0 {
-        let mut named = values.unknown.iter().take(5).map(|v| format!("'{v}'")).collect::<Vec<_>>().join(", ");
-        if count > 5 {
-            named.push_str(&format!(" and {} more", count - 5));
-        }
-        // Of a layer read in place, those elsewhere aren't counted.
-        let of = if streamed { " among the features read for the view" } else { "" };
-        s.notify(format!("{name}: {count} road type(s) it doesn't know{of} are drawn as {OTHER_VALUES}: {named}"), false);
+    for text in said {
+        s.notify_text(text, false);
     }
-    values.unknown.truncate(MOST_NAMED);
     let classes: Vec<Value> =
         ROADS.iter().zip(&values.known).filter(|(_, v)| !v.is_empty()).map(|(road, v)| json!({"label": road.label, "values": v})).collect();
-    Ok(json!({"field": values.field, "palette": palette.name, "classes": classes, "other": values.unknown, "otherCount": count}))
+    let mut out = json!({"field": values.field, "palette": palette.name, "classes": classes, "other": values.unknown, "otherCount": count});
+    if let (true, Some(out)) = (values.uncounted, out.as_object_mut()) {
+        out.insert("otherCountIsLeast".into(), true.into());
+    }
+    Ok(out)
 }

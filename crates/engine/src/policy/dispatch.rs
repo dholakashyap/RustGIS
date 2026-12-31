@@ -305,6 +305,7 @@ impl Session {
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "layer.styleRoads"
                 | "analysis.route"
                 | "analysis.simulate"
                 | "style.apply"
