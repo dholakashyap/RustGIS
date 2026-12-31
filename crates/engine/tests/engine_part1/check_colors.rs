@@ -243,6 +243,9 @@ fn what_differs_in_more_than_colour_is_told_apart() {
     let none = |color: Rgba| LineStroke { color: Some(color), ..wide(0.0) };
     assert_eq!(strokes(&[wide(1.5), none(BLUE)], &[wide(1.5), none(RED)]), 1);
     assert_eq!(strokes(&[wide(1.5)], &[LineStroke { dash: Dash::new(&[4.0, 2.0]), ..wide(1.5) }]), 0);
+    let dash = |lengths: &[f32]| LineStroke { dash: Dash::new(lengths), ..wide(1.5) };
+    assert_eq!(strokes(&[dash(&[4.0, 2.0])], &[dash(&[1.0, 1.0])]), 0, "dashed and dotted");
+    assert_eq!(strokes(&[dash(&[4.0, 2.0])], &[dash(&[4.0, 2.0])]), 1);
     let casing = |color: Rgba| LineStroke { color: Some(color), ..wide(3.0) };
     assert_eq!(strokes(&[casing(BLUE), wide(1.5)], &[casing(BLUE), wide(1.5)]), 1);
     assert_eq!(strokes(&[casing(BLUE), wide(1.5)], &[casing(RED), wide(1.5)]), 0);

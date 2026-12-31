@@ -340,7 +340,7 @@ fn drawn_classes(job: &Job, l: &Layer) -> Result<(Vec<Class>, Vec<u32>), String>
     progress::begin(class_of.len());
     for (row, of) in class_of.iter_mut().enumerate() {
         if row.is_multiple_of(LOOK_EVERY) {
-            progress::step((rows.len() - row).min(LOOK_EVERY)).map_err(|e| e.to_string())?;
+            progress::step(rows.len().saturating_sub(row).min(LOOK_EVERY)).map_err(|e| e.to_string())?;
         }
         let drawn = rows.get(row).copied().unwrap_or(false) && ds.features.has_geometry(row);
         if !drawn || l.renderer.switched_off_with(ds, row, &classer) {
@@ -579,7 +579,7 @@ fn told_apart(l: &Layer, a: &Class, b: &Class) -> bool {
         GeometryType::Polygon => {
             a.patterns.len() != b.patterns.len() || a.patterns.iter().zip(&b.patterns).any(|(a, b)| other_pattern(a, b))
         }
-        GeometryType::Polyline => a.dash.is_some() != b.dash.is_some() || (!sized && times(a.width, b.width, OTHER_WIDTH)),
+        GeometryType::Polyline => a.dash != b.dash || (!sized && times(a.width, b.width, OTHER_WIDTH)),
         _ => a.marker != b.marker || (!sized && times(a.size, b.size, OTHER_SIZE)),
     }
 }
