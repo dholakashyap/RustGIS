@@ -3392,10 +3392,20 @@ pub(super) fn alpha_byte_hits_no_data(r: &Raster, alpha: usize) -> Result<bool> 
 
 /// Whether band `b` is written as bytes: whole numbers within 0–255 (or no valid pixels at all),
 /// and a no-data value that is one too. A colour band's statistics leave out the cells its alpha
-/// draws see-through (#1810), so those cells' values are looked at too: a file is written in the
-/// type it was before, whatever they hold.
-pub(super) fn fits_bytes(r: &Raster, b: usize) -> bool {
-    stats_fit_bytes(r, b) && whole_cells(r, b, 255.0)
+/// draws see-through (#1810), so those cells' values are looked at too: a fraction in any of them
+/// keeps the band in floats, as one in a visible cell does. Listens for Cancel.
+pub(super) fn fits_bytes(r: &Raster, b: usize) -> Result<bool> {
+    Ok(stats_fit_bytes(r, b) && whole_cells(r, b, 255.0)?)
+}
+
+/// Whether every one of `bands` passes `fits`, asked in order up to the first that doesn't.
+pub(super) fn every_band(bands: &[usize], fits: impl Fn(usize) -> Result<bool>) -> Result<bool> {
+    for &b in bands {
+        if !fits(b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether band `b`'s statistics and the no-data value allow bytes ([`fits_bytes`]), for a caller
@@ -3411,17 +3421,33 @@ fn stats_fit_bytes(r: &Raster, b: usize) -> bool {
 /// Whether band `b`'s valid cells are whole numbers from 0 to `max`, whatever its type says: an
 /// 8- or 16-bit raster holds fractions after a mosaic with a float one or a resampling. A band
 /// whose statistics list its whole values is only looked at where they leave cells out, under an
-/// alpha; any other is read whole, on several threads. That has no look at Cancel: it only compares
-/// numbers (100 million cells in about 0.2 s on one thread), and the much longer encoding after it
-/// does look.
-pub(super) fn whole_cells(r: &Raster, b: usize, max: f32) -> bool {
-    let Some(band) = r.bands.get(b) else { return false };
-    let whole = |v: f32| !r.is_valid(v) || (v.fract() == 0.0 && (0.0..=max).contains(&v));
-    if band.stats.categories.is_some() {
-        return r.see_through_cells(b).is_none_or(|hidden| band.data.iter().enumerate().all(|(i, &v)| !hidden(i) || whole(v)));
+/// alpha; any other is read whole. On several threads, each looking at Cancel every million cells.
+pub(super) fn whole_cells(r: &Raster, b: usize, max: f32) -> Result<bool> {
+    const PIECE: usize = 1 << 20;
+    let Some(band) = r.bands.get(b) else { return Ok(false) };
+    let listed = band.stats.categories.is_some();
+    let hidden = r.see_through_cells(b).filter(|_| listed);
+    if listed && hidden.is_none() {
+        return Ok(true);
     }
-    let threads = super::threads_for(band.data.len());
-    super::on_runs(&band.data, threads, |_, run| run.iter().all(|&v| whole(v))).iter().all(|&fits| fits)
+    let whole = |v: f32| !r.is_valid(v) || (v.fract() == 0.0 && (0.0..=max).contains(&v));
+    // The probe is the calling thread's: carried to the workers.
+    let probe = crate::progress::current();
+    let fits = super::on_runs(&band.data, super::threads_for(band.data.len()), |start, run| {
+        run.chunks(PIECE).enumerate().all(|(k, cells)| {
+            if probe.as_ref().is_some_and(|p| p.cancelled()) {
+                return false;
+            }
+            let at = start + k * PIECE;
+            match &hidden {
+                Some(hidden) => cells.iter().enumerate().all(|(i, &v)| whole(v) || !hidden(at + i)),
+                None => cells.iter().all(|&v| whole(v)),
+            }
+        })
+    });
+    // A cancelled look says nothing of the cells.
+    crate::progress::check()?;
+    Ok(fits.iter().all(|&fits| fits))
 }
 
 /// The bands [`write`] writes of `r` given `band`: RGB and its fourth sample (alpha only when
@@ -3710,7 +3736,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         let extra = if fourth_band { fourth() } else { Vec::new() };
         // A float raster's alpha is opaque at 1, a byte file's at 255.
         let float_alpha = fourth_band && matches!(r.color, ColorHint::Rgb { alpha: true }) && super::alpha_max(&r.data_type) == 1.0;
-        if written.iter().all(|&b| fits_bytes(r, b))
+        if every_band(written, |b| fits_bytes(r, b))?
             // An alpha byte equal to no-data would read back as no value: keep floats.
             && !(float_alpha && alpha_byte_hits_no_data(r, 3)?)
             && !byte_holes()?
@@ -3808,7 +3834,7 @@ fn colour_byte_holes(r: &Raster, band: usize) -> Result<bool> {
 fn default_plain_type(r: &Raster, band: usize, written: &[usize], rgb: bool, all_bands: bool) -> Result<super::PixelType> {
     // Colour bands: bytes as [`encode`]'s colour branch decides (not its every-band branch).
     if rgb && !all_bands {
-        let bytes = (!written.contains(&3) || fits_bytes(r, 3)) && (0..3).all(|b| fits_bytes(r, b)) && !colour_byte_holes(r, band)?;
+        let bytes = every_band(written, |b| fits_bytes(r, b))? && !colour_byte_holes(r, band)?;
         return Ok(if bytes { super::PixelType::UInt8 } else { super::PixelType::Float32 });
     }
     let byte_type = r.data_type == "UInt8";
