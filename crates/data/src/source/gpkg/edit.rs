@@ -2603,6 +2603,38 @@ mod tests {
         }
     }
 
+    /// Cancel stops the browser's scan for an extent at the row it comes at, whatever rows follow.
+    #[test]
+    fn cancel_ends_the_scan_for_an_extent() {
+        use crate::progress::{install, tests::Counted};
+        let (_dir, path) = fixture();
+        let conn = Connection::open(&path).unwrap();
+        let blob = [&b"GP\0\x01"[..], &4326i32.to_le_bytes(), &circles(0.0, 3_000)[40..]].concat();
+        for _ in 0..20 {
+            conn.execute("INSERT INTO roads (geom) VALUES (?1)", [&blob]).unwrap();
+        }
+        conn.execute("UPDATE gpkg_contents SET min_x = NULL", []).unwrap();
+        let bytes = Arc::new(std::fs::read(&path).unwrap());
+        // How often an opening looks at Cancel, which comes at its look `stop`.
+        let open = |stop| {
+            let probe = Arc::new(Counted { after_checks: stop, ..Default::default() });
+            let run = install(Some(probe.clone()));
+            let opened = crate::source::gpkg_mem::GpkgMemSource::open_shared(crate::source::Shared(bytes.clone()), None).map(|_| ());
+            drop(run);
+            (opened, probe.checks.load(Ordering::Relaxed))
+        };
+        let (opened, whole) = open(None);
+        opened.unwrap();
+        // Each of the 20 curves, and each of the 21 rows.
+        assert!(whole >= 41, "{whole}");
+        for stop in 0..whole {
+            let (opened, looks) = open(Some(stop));
+            assert!(matches!(opened, Err(DataError::Cancelled)), "look {stop}");
+            // Within a curve it is seen once more, at the next row.
+            assert!(looks <= stop + 2, "look {stop}: {looks}");
+        }
+    }
+
     /// The bounds the file gives the table.
     fn contents_bounds(conn: &Connection) -> Extent {
         conn.query_row("SELECT min_x, min_y, max_x, max_y FROM gpkg_contents", [], |r| {

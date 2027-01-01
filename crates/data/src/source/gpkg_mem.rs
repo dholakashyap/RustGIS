@@ -412,8 +412,14 @@ impl GpkgMemSource {
     /// The union of the envelopes in the geometry headers (native coordinates).
     fn envelopes(&self) -> Result<Extent> {
         let mut e = Extent::EMPTY;
+        let mut cancelled = Ok(());
         self.db
             .rows(&self.table, |_, r| {
+                // Cancel also stops the measuring of a curve, which then isn't in the extent.
+                cancelled = crate::progress::check();
+                if cancelled.is_err() {
+                    return ControlFlow::Break(());
+                }
                 if let Some(Val::Blob(b)) = self.geom_col.and_then(|c| r.get(c))
                     && let Some((env, body)) = super::gpkg_blob::split_blob(b)
                 {
@@ -429,7 +435,8 @@ impl GpkgMemSource {
                 ControlFlow::Continue(())
             })
             .map_err(err)?;
-        // A curve whose measuring Cancel stopped isn't in it.
+        cancelled?;
+        // The last row's curve has no row after it to say so.
         crate::progress::check()?;
         Ok(e)
     }
