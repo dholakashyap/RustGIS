@@ -20,11 +20,19 @@ Dropped means data was left out and is not in the result.
 
 ### `dropped.catalog-link` { #dropped.catalog-link }
 
-A STAC catalog link was left out because its address was missing or unusable, or the catalog was not allowed to reach it, or a collection of a STAC API because it has no id.
+A STAC catalog link was left out because its address was missing or unusable, or the catalog was not allowed to reach it.
 
 **Where you see it:** listing collections, searching a static STAC catalog or browsing a saved STAC connection.
 
-**What to do:** Check the catalog's links. Use short, valid HTTP or HTTPS addresses that the catalog is allowed to reach. Give each collection of an API an id.
+**What to do:** Check the catalog's links. Use short, valid HTTP or HTTPS addresses that the catalog is allowed to reach.
+
+### `dropped.collection` { #dropped.collection }
+
+A collection of a STAC API was left out because it has no id, which a search needs to name it.
+
+**Where you see it:** listing the collections of a STAC API or browsing a saved STAC connection.
+
+**What to do:** Give each collection of the API an id.
 
 ### `dropped.legend` { #dropped.legend }
 

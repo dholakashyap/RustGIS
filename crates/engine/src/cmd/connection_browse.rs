@@ -1268,8 +1268,8 @@ mod tests {
             let mut expected = Vec::new();
             match unnamed {
                 0 => {}
-                1 => expected.push(("1 collection was left out because it has no id".to_string(), Some(LossCode::DroppedCatalogLink))),
-                n => expected.push((format!("{n} collections were left out because they have no id"), Some(LossCode::DroppedCatalogLink))),
+                1 => expected.push(("1 collection was left out because it has no id".to_string(), Some(LossCode::DroppedCollection))),
+                n => expected.push((format!("{n} collections were left out because they have no id"), Some(LossCode::DroppedCollection))),
             }
             match omitted {
                 0 => {}
