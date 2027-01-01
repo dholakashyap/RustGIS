@@ -385,6 +385,8 @@ impl GpkgMemSource {
         src.info.extent = src.reproject.extent_to_lonlat(&native);
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = src.peek_kind();
+            // Cancel stops the conversion of a curve, which then gives no type.
+            crate::progress::check()?;
         }
         Ok(src)
     }

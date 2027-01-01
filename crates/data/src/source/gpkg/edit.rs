@@ -2635,6 +2635,34 @@ mod tests {
         }
     }
 
+    /// An opening that Cancel reaches while it looks for the type of a table declared as plain `GEOMETRY`
+    /// says so, rather than giving a source without one.
+    #[test]
+    fn cancel_ends_an_opening_that_looks_for_the_type() {
+        use crate::progress::{install, tests::Counted};
+        use crate::source::{FeatureSource, Shared, gpkg::GpkgSource, gpkg_mem::GpkgMemSource};
+        let (_dir, path) = fixture();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE gpkg_geometry_columns SET geometry_type_name = 'GEOMETRY'", []).unwrap();
+        conn.execute("UPDATE roads SET geom = ?1", [circles(0.0, 3_000)]).unwrap();
+        let bytes = Arc::new(std::fs::read(&path).unwrap());
+        let desktop = || GpkgSource::open(&path, None).map(|s| s.info().geometry_type);
+        let browser = || GpkgMemSource::open_shared(Shared(bytes.clone()), None).map(|s| s.info().geometry_type);
+        for (reader, open) in [("desktop", &desktop as &dyn Fn() -> Result<crate::GeometryType>), ("browser", &browser)] {
+            let mut stop = 0;
+            let kind = loop {
+                let _run = install(Some(Arc::new(Counted { after_checks: Some(stop), ..Default::default() })));
+                match open() {
+                    Ok(kind) => break kind,
+                    Err(e) => assert!(matches!(e, DataError::Cancelled), "{reader}, look {stop}: {e}"),
+                }
+                stop += 1;
+            };
+            assert_eq!(kind, crate::GeometryType::Polyline, "{reader}, look {stop}");
+            assert!(stop >= 2, "{reader}: {stop}");
+        }
+    }
+
     /// The bounds the file gives the table.
     fn contents_bounds(conn: &Connection) -> Extent {
         conn.query_row("SELECT min_x, min_y, max_x, max_y FROM gpkg_contents", [], |r| {

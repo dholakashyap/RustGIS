@@ -178,6 +178,8 @@ impl FgbOpen {
         }
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = src.peek_kind();
+            // Cancel stops the conversion of a curve, which then gives no type.
+            crate::progress::check()?;
         }
         Ok(src)
     }
@@ -2117,6 +2119,26 @@ mod geometry_fits_tests {
             assert_eq!(read(row, most - 1), (Err("no room".into()), vec![]));
         }
         assert!(matches!(&read(&line, 0), (Ok(()), given) if given.len() == 2 && given.iter().all(|(asked, _)| *asked == 0)));
+    }
+
+    /// An opening that Cancel reaches while it looks for the type of a file that declares none says so,
+    /// rather than giving a source without one.
+    #[test]
+    fn cancel_ends_an_opening_that_looks_for_the_type() {
+        use crate::progress::{install, tests::Counted};
+        let arcs = (0..=6_000).flat_map(|i| [f64::from(i), f64::from(i % 2)]).collect();
+        let bytes = stored_file(GeometryKind::Unknown, &[Stored(GeometryKind::CircularString, arcs, vec![])]);
+        let mut stop = 0;
+        let source = loop {
+            let _run = install(Some(std::sync::Arc::new(Counted { after_checks: Some(stop), ..Default::default() })));
+            match super::super::open_bytes("c.fgb", bytes.clone(), None) {
+                Ok(source) => break source,
+                Err(e) => assert!(matches!(e, crate::DataError::Cancelled), "look {stop}: {e}"),
+            }
+            stop += 1;
+        };
+        assert_eq!(source.info().geometry_type, crate::GeometryType::Polyline, "look {stop}");
+        assert!(stop >= 2, "{stop}");
     }
 
     /// A view of curves is kept within its budget, from a file and by its address.
