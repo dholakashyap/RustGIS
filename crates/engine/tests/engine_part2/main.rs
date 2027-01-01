@@ -8,11 +8,9 @@ use rustgis_engine::{Project, Session, sample};
 use serde_json::{Value, json};
 
 mod arc_grid;
+mod arcgis_pro;
 mod city_model_group;
 mod elevation_tiles;
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "../common/export_files_fixture.rs"]
-mod export_files_fixture;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_own_source;
 #[cfg(not(target_arch = "wasm32"))]
@@ -39,11 +37,12 @@ mod qgis_atlas;
 mod qgis_services;
 #[path = "../common/range_server_fixture.rs"]
 mod range_server_fixture;
+mod raster_io;
 mod raster_mask;
+mod raster_relief;
 #[cfg(not(target_arch = "wasm32"))]
 mod remembered_database_packets;
-#[path = "../common/scaled_raster_fixture.rs"]
-mod scaled_raster_fixture;
+mod reverse_geocode;
 mod scaled_tiles;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/scene_export_fixture.rs"]
@@ -2729,6 +2728,8 @@ fn expression_keys_are_marked_by_their_type() {
         "layer.definitionQuery where",
         "layer.symbolBy angle",
         "layer.symbolBy fill",
+        "layer.symbolBy gradientFrom",
+        "layer.symbolBy gradientTo",
         "layer.symbolBy size",
         "layer.symbolBy stroke",
         "layer.symbolBy strokeWidth",
@@ -2969,7 +2970,7 @@ fn geojson_collection_import_reports_loss_even_without_surviving_geometry() {
     let mut s = new_session(Project::default());
     s.run("layer.addDataText", &json!({"fileName":"collection.geojson", "text":collection.to_string()})).unwrap();
     let dropped = rustgis_data::loss::LossCode::DroppedFeature;
-    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 features had unreadable geometry")).count(), 1);
+    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(dropped) && n.text.contains("1 feature had unreadable geometry")).count(), 1);
     assert!(s.map().layers.is_empty(), "a partial geometry must never become a layer");
 
     let mut clean = new_session(Project::default());
@@ -9409,7 +9410,7 @@ fn a_pdf_is_added_back_as_a_raster() {
             place,
             layers,
             None,
-            true,
+            &Default::default(),
         )
         .unwrap();
         let id = s.download_started();
@@ -9519,7 +9520,7 @@ fn an_uploaded_or_downloaded_pdf_with_layers_is_added_as_a_group_of_them() {
         place,
         layers_wanted,
         None,
-        true,
+        &Default::default(),
     )
     .unwrap();
     let mut d = new_session(Project::default());
@@ -15533,7 +15534,7 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
         [expected.clone(), expected.clone(), expected],
         "clip, projection and resample must preserve RGB interpretations"
     );
-    let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false };
+    let grey = |band| RasterRenderer::Stretch { band, ramp: rustgis_map::Ramp::gray(), invert: false, stops: None };
     s.run("layer.addDataBytes", &json!({"fileName": "Single.tif", "data": tiff(1, ColorHint::Gray, &[], &[], &[])})).unwrap();
     assert_eq!(s.map().layer_by_name("Single").unwrap().raster.as_ref().unwrap().style.renderer, grey(0));
     let palette = rustgis_data::raster::cog::example_with(&rustgis_data::raster::cog::Example {
