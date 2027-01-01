@@ -5943,26 +5943,33 @@ pub(crate) mod tests {
             let mut entries: Vec<_> = (0..count).map(|i| json!({"id": format!("c{i}")})).collect();
             entries.extend(vec![json!({"title": "no id"}); unnamed]);
             let answer = json!({"collections": entries}).to_string().into_bytes();
+            // The map asks for its basemap too.
             cache::set_fetcher(move |url, done| {
-                assert!(url.contains("stac.example/collections"), "{url}");
-                done(Ok(answer.clone()));
+                done(if url.contains("stac.example/collections") { Ok(answer.clone()) } else { Err("not in this test".into()) });
             });
             let mut app = RustGisApp::with_sample();
+            app.run("ui.dialog", json!({"name": "stac"})).unwrap();
             app.ui.stac.api = "https://stac.example".into();
             let mark = app.session.notice_mark();
             // The pane's boxes for the API and the collection have no name of their own.
             let mut h = egui_kittest::Harness::builder()
                 .with_accessibility_check(false)
-                .with_size(egui::vec2(900.0, 700.0))
-                .build_ui_state(|ui, app: &mut RustGisApp| dialog(app, ui), app);
-            h.step();
+                .with_size(egui::vec2(1200.0, 900.0))
+                .with_max_steps(64)
+                .build_ui_state(
+                    |ui, app: &mut RustGisApp| {
+                        app.logic(ui.ctx());
+                        app.ui(ui);
+                    },
+                    app,
+                );
+            h.run_steps(6);
             h.get_by_role_and_label(egui::accesskit::Role::Button, "Collections").click();
-            h.step();
-            let ctx = h.ctx.clone();
-            poll(h.state_mut(), &ctx);
+            h.run_steps(4);
             let app = h.state();
             assert_eq!(app.ui.stac.collections.len(), 2000);
-            let said: Vec<_> = app.session.notices_since(mark).iter().map(|n| (n.text.to_string(), n.loss())).collect();
+            let notices = app.session.notices_since(mark);
+            let said: Vec<_> = notices.iter().filter(|n| n.text.contains("collection")).map(|n| (n.text.to_string(), n.loss())).collect();
             let codes = [Some(LossCode::DroppedCollection), Some(LossCode::DroppedOverLimit)];
             let expected: Vec<_> = expected.into_iter().map(String::from).zip(codes).collect();
             assert_eq!(said, expected, "{count} {unnamed}");
