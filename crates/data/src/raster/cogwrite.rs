@@ -41,7 +41,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
-use super::geotiff::{GeoKeys, alpha_byte_hits_no_data, fits_bytes, geo_keys};
+use super::geotiff::{GeoKeys, alpha_byte_hits_no_data, fits_bytes, geo_keys, whole_cells};
 use super::{ColorHint, Raster};
 use crate::capped::Limit;
 use crate::{DataError, Result};
@@ -635,7 +635,7 @@ fn fits_shorts(r: &Raster, b: usize) -> bool {
     let Some(band) = r.bands.get(b) else { return false };
     let s = &band.stats;
     let nodata_ok = r.nodata.is_none_or(|d| (0.0..=65_535.0).contains(&d) && d.fract() == 0.0);
-    r.data_type == "UInt16" && nodata_ok && ((s.min >= 0.0 && s.max <= 65_535.0) || s.count == 0)
+    r.data_type == "UInt16" && nodata_ok && ((s.min >= 0.0 && s.max <= 65_535.0) || s.count == 0) && whole_cells(r, b, 65_535.0)
 }
 
 /// Chooses the file's samples like [`super::geotiff::write`] does, except for a colour cell with
