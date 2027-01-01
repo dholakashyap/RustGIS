@@ -906,11 +906,14 @@ fn catalogue(s: &mut Session, c: &Connection, text: &str, origin: &address::Orig
 
 /// A STAC API's collections, with a notice of those left out.
 fn collections(s: &mut Session, bytes: &[u8]) -> Result<Found, String> {
-    let stac::CollectionListing { collections: list, skipped, omitted } = stac::parse_collections(bytes)?;
-    let omitted = omitted + list.len().saturating_sub(MAX_CHILDREN);
-    crate::cmd::stac::CatalogLosses { unnamed_collections: skipped, omitted_collections: omitted, ..Default::default() }.say(s);
+    let mut listing = stac::parse_collections(bytes)?;
+    listing.omitted += listing.collections.len().saturating_sub(MAX_CHILDREN);
+    crate::cmd::stac::CatalogLosses::of_api(&listing).say(s);
+    let truncated = listing.truncated();
     let mut found = Found::new(
-        list.into_iter()
+        listing
+            .collections
+            .into_iter()
             .take(MAX_CHILDREN)
             .map(|c| {
                 let node = format!("collection:{}", c.id);
@@ -918,7 +921,7 @@ fn collections(s: &mut Session, bytes: &[u8]) -> Result<Found, String> {
             })
             .collect(),
     );
-    found.truncated = skipped > 0 || omitted > 0;
+    found.truncated = truncated;
     Ok(found)
 }
 
@@ -1283,6 +1286,33 @@ mod tests {
                 )),
             }
             assert_eq!(said, expected, "{count} {unnamed}");
+        }
+    }
+    /// A level of an API that sends only its first page, or gives an id twice: what it has and didn't send is
+    /// said, and a collection has one node (#6560).
+    #[test]
+    fn browsing_an_api_says_what_its_server_did_not_send() {
+        use rustgis_data::loss::LossCode;
+        let next = json!([{"rel": "next", "href": "https://x.org/collections?page=2"}]);
+        for (rest, said) in [
+            (json!({"numberMatched": 3}), None),
+            (
+                json!({"numberMatched": 443, "links": next}),
+                Some("440 collections were left out because the server sent only the first page"),
+            ),
+            (json!({"links": next}), Some("Some collections were left out because the server sent only the first page")),
+        ] {
+            let mut session = crate::Session::new(crate::Project::default());
+            let mut answer = rest.clone();
+            answer["collections"] = json!([{"id": "a"}, {"id": "b"}, {"id": "a"}]);
+            let found = super::collections(&mut session, answer.to_string().as_bytes()).unwrap();
+            assert_eq!((found.children.len(), found.truncated), (2, said.is_some()), "{rest}");
+            let notices = session.notices_since(0);
+            assert_eq!(notices.len(), usize::from(said.is_some()), "{rest}");
+            if let Some(said) = said {
+                assert!(notices[0].text.contains(said), "{}", notices[0].text);
+                assert_eq!(notices[0].loss(), Some(LossCode::DroppedOverLimit));
+            }
         }
     }
     /// A catalogue connection's records are judged by where its answer was read, and what they link

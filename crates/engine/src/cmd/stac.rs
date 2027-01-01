@@ -175,12 +175,14 @@ impl Listed {
             }
             return Ok(Listed { out, links });
         }
-        let stac::CollectionListing { collections: c, skipped, omitted } = stac::parse_collections(bytes)?;
+        let listing = stac::parse_collections(bytes)?;
+        let (truncated, links) = (listing.truncated(), CatalogLosses::of_api(&listing));
+        let c = listing.collections;
         let mut out = json!({"count": c.len(), "collections": c.iter().map(|c| json!({"id": c.id, "title": c.title})).collect::<Vec<_>>()});
-        if skipped > 0 || omitted > 0 {
+        if truncated {
             out["truncated"] = json!(true);
         }
-        Ok(Listed { out, links: CatalogLosses { unnamed_collections: skipped, omitted_collections: omitted, ..Default::default() } })
+        Ok(Listed { out, links })
     }
 
     fn say(self, s: &mut Session) -> Value {
@@ -252,9 +254,24 @@ pub(super) struct CatalogLosses {
     pub unnamed_collections: usize,
     /// Collections of an API past the listing limit.
     pub omitted_collections: usize,
+    /// Collections an API says it has and didn't send.
+    pub unsent_collections: usize,
+    /// Whether an API has another page of collections, without saying how many.
+    pub more_collections: bool,
 }
 
 impl CatalogLosses {
+    /// What the list of an API's collections leaves out.
+    pub(super) fn of_api(listing: &stac::CollectionListing) -> CatalogLosses {
+        CatalogLosses {
+            unnamed_collections: listing.skipped,
+            omitted_collections: listing.omitted,
+            unsent_collections: listing.unsent,
+            more_collections: listing.more,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn say(self, s: &mut Session) {
         let mut say = |code, n: usize, one, many| {
             s.notify_counted(Some(code), if n == 1 { one } else { many }, u32::try_from(n).unwrap_or(u32::MAX));
@@ -295,6 +312,17 @@ impl CatalogLosses {
             "{n} collection was left out because the listing limit was reached",
             "{n} collections were left out because the listing limit was reached",
         );
+        say(
+            LossCode::DroppedOverLimit,
+            self.unsent_collections,
+            "{n} collection was left out because the server sent only the first page of its list",
+            "{n} collections were left out because the server sent only the first page of its list",
+        );
+        if self.more_collections {
+            let text =
+                "Some collections were left out because the server sent only the first page of its list, without saying how many there are";
+            s.notify_loss(LossCode::DroppedOverLimit, crate::notice_text::NoticeText::term(text));
+        }
     }
 }
 

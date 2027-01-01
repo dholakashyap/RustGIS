@@ -683,12 +683,15 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     let previous = st.info.take();
     match asked {
         Asked::Collections(api) => match r.and_then(|f| stac::parse_collections(&f.bytes)) {
-            Ok(stac::CollectionListing { collections: c, skipped, omitted }) => {
+            Ok(stac::CollectionListing { collections: c, skipped, omitted, unsent, more }) => {
                 if skipped > 0 {
                     app.session.say(Note::loss(LossCode::DroppedCollection, collections_unnamed(skipped)));
                 }
                 if omitted > 0 {
                     app.session.say(Note::loss(LossCode::DroppedOverLimit, collections_omitted(omitted)));
+                }
+                if unsent > 0 || more {
+                    app.session.say(Note::loss(LossCode::DroppedOverLimit, collections_unsent(unsent)));
                 }
                 st.info = Some(i18n::fmt("{n} collections", &[("n", &c.len().to_string())]));
                 st.collections = c.into_iter().map(|c| (c.id, c.title)).collect();
@@ -3468,6 +3471,19 @@ fn collections_omitted(n: usize) -> String {
     }
 }
 
+/// The notice of `n` collections an API says it has and didn't send, one or several, or 0 when it has more
+/// without saying how many.
+fn collections_unsent(n: usize) -> String {
+    match n {
+        0 => i18n::fmt(
+            "Some collections were left out because the server sent only the first page of its list, without saying how many there are",
+            &[],
+        ),
+        1 => i18n::fmt("1 collection was left out because the server sent only the first page of its list", &[]),
+        _ => i18n::fmt("{n} collections were left out because the server sent only the first page of its list", &[("n", &n.to_string())]),
+    }
+}
+
 /// The notice of `n` catalog links left out for an address that can't be used, one or several.
 fn links_unusable(n: usize) -> String {
     if n == 1 {
@@ -5919,30 +5935,62 @@ pub(crate) mod tests {
         assert!(app.ui.stac.collections.is_empty(), "stale listing must not populate the new project's STAC panel");
     }
 
-    /// A listing says the collections without an id and those past its limit, and a whole one nothing (#6560).
+    /// A listing says the collections without an id and those past its limit and those the
+    /// server didn't send, and a whole one nothing (#6560).
     #[test]
     fn a_stac_listing_says_the_collections_it_leaves_out() {
         let _turn = crate::fetching::turn();
         use egui_kittest::kittest::Queryable;
-        for (count, unnamed, expected) in [
-            (2000, 0, vec![]),
+        let next = json!([{"rel": "next", "href": "https://stac.example/collections?page=2"}]);
+        let (unnamed_code, limit) = (Some(LossCode::DroppedCollection), Some(LossCode::DroppedOverLimit));
+        for (count, unnamed, rest, expected) in [
+            (0, 0, json!({}), vec![]),
+            (2000, 0, json!({"numberMatched": 2000}), vec![]),
             (
                 2001,
                 1,
-                vec!["1 collection was left out because it has no id", "1 collection was left out because the listing limit was reached"],
+                json!({}),
+                vec![
+                    ("1 collection was left out because it has no id", unnamed_code),
+                    ("1 collection was left out because the listing limit was reached", limit),
+                ],
             ),
             (
                 2500,
                 2,
+                json!({}),
                 vec![
-                    "2 collections were left out because they have no id",
-                    "500 collections were left out because the listing limit was reached",
+                    ("2 collections were left out because they have no id", unnamed_code),
+                    ("500 collections were left out because the listing limit was reached", limit),
                 ],
+            ),
+            (
+                10,
+                0,
+                json!({"numberMatched": 443, "links": next}),
+                vec![("433 collections were left out because the server sent only the first page of its list", limit)],
+            ),
+            (
+                10,
+                0,
+                json!({"numberMatched": 11}),
+                vec![("1 collection was left out because the server sent only the first page of its list", limit)],
+            ),
+            (
+                20,
+                0,
+                json!({"links": next}),
+                vec![(
+                    "Some collections were left out because the server sent only the first page of its list, without saying how many there are",
+                    limit,
+                )],
             ),
         ] {
             let mut entries: Vec<_> = (0..count).map(|i| json!({"id": format!("c{i}")})).collect();
             entries.extend(vec![json!({"title": "no id"}); unnamed]);
-            let answer = json!({"collections": entries}).to_string().into_bytes();
+            let mut answer = rest.clone();
+            answer["collections"] = json!(entries);
+            let answer = answer.to_string().into_bytes();
             // The map asks for its basemap too.
             cache::set_fetcher(move |url, done| {
                 done(if url.contains("stac.example/collections") { Ok(answer.clone()) } else { Err("not in this test".into()) });
@@ -5967,12 +6015,11 @@ pub(crate) mod tests {
             h.get_by_role_and_label(egui::accesskit::Role::Button, "Collections").click();
             h.run_steps(4);
             let app = h.state();
-            assert_eq!(app.ui.stac.collections.len(), 2000);
+            assert_eq!(app.ui.stac.collections.len(), count.min(2000));
             let notices = app.session.notices_since(mark);
             let said: Vec<_> = notices.iter().filter(|n| n.text.contains("collection")).map(|n| (n.text.to_string(), n.loss())).collect();
-            let codes = [Some(LossCode::DroppedCollection), Some(LossCode::DroppedOverLimit)];
-            let expected: Vec<_> = expected.into_iter().map(String::from).zip(codes).collect();
-            assert_eq!(said, expected, "{count} {unnamed}");
+            let expected: Vec<_> = expected.into_iter().map(|(text, code)| (text.to_string(), code)).collect();
+            assert_eq!(said, expected, "{count} {unnamed} {rest}");
         }
     }
 

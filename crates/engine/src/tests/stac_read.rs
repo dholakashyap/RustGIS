@@ -78,6 +78,9 @@ fn a_long_stac_listing_is_parsed_on_its_thread_with_cancel() {
     let collections: Vec<_> = (0..2500).map(|i| json!({"id": format!("c{i}"), "title": "T", "description": pad})).collect();
     let links: Vec<_> = (0..2500).map(|i| json!({"rel": "child", "href": format!("./{i}/catalog.json"), "description": pad})).collect();
     let few = json!({"collections": collections[..2000]}).to_string();
+    let paged = json!({"collections": collections[..10], "numberMatched": 443}).to_string();
+    let next = json!([{"rel": "next", "href": "https://x.org/collections?page=2"}]);
+    let uncounted = json!({"collections": collections[..10], "links": next}).to_string();
     let api = json!({"collections": collections}).to_string();
     let catalog = json!({"type": "Catalog", "id": "c", "links": links}).to_string();
     let pieces = (api.len().min(catalog.len()) / PIECE) as u64;
@@ -92,6 +95,8 @@ fn a_long_stac_listing_is_parsed_on_its_thread_with_cancel() {
     let base = serve_routes(
         vec![
             ("/few/collections", few),
+            ("/paged/collections", paged),
+            ("/uncounted/collections", uncounted),
             ("/v1/collections", api),
             ("/c/catalog.json", catalog),
             ("/late/catalog.json", late),
@@ -99,9 +104,14 @@ fn a_long_stac_listing_is_parsed_on_its_thread_with_cancel() {
         ],
         100_000,
     );
-    for (path, count, notes, looks_for) in
-        [("few", 2000, 0, 4), ("v1", 2000, 1, pieces), ("c/catalog.json", 2000, 1, pieces), ("late/catalog.json", 1, 1, scan)]
-    {
+    for (path, count, notes, looks_for) in [
+        ("few", 2000, 0, 4),
+        ("paged", 10, 1, 1),
+        ("uncounted", 10, 1, 1),
+        ("v1", 2000, 1, pieces),
+        ("c/catalog.json", 2000, 1, pieces),
+        ("late/catalog.json", 1, 1, scan),
+    ] {
         let q = json!({"url": format!("{base}/{path}")});
         let mut here = Session::new(Project::default());
         let answer = here.run("stac.collections", &q).unwrap();
