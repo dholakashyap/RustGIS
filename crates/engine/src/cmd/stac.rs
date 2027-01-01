@@ -279,7 +279,7 @@ impl CatalogLosses {
             "{n} catalog links were left out because their node addresses are too long or contain control characters",
         );
         say(
-            LossCode::DroppedCatalogLink,
+            LossCode::DroppedCollection,
             self.unnamed_collections,
             "{n} collection was left out because it has no id",
             "{n} collections were left out because they have no id",

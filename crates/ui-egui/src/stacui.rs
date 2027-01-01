@@ -685,7 +685,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         Asked::Collections(api) => match r.and_then(|f| stac::parse_collections(&f.bytes)) {
             Ok(stac::CollectionListing { collections: c, skipped, omitted }) => {
                 if skipped > 0 {
-                    app.session.say(Note::loss(LossCode::DroppedCatalogLink, collections_unnamed(skipped)));
+                    app.session.say(Note::loss(LossCode::DroppedCollection, collections_unnamed(skipped)));
                 }
                 if omitted > 0 {
                     app.session.say(Note::loss(LossCode::DroppedOverLimit, collections_omitted(omitted)));
@@ -764,10 +764,10 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         Asked::Children(url) => match r.and_then(|f| Ok((f.origin.reach(), catalog::parse_children_noted(&f.bytes, &f.origin)?))) {
             Ok((reach, listing)) => {
                 if listing.refused > 0 {
-                    app.session.notify(links_refused(listing.refused), false);
+                    app.session.say(Note::loss(LossCode::DroppedCatalogLink, links_refused(listing.refused)));
                 }
                 if listing.skipped > 0 {
-                    app.session.notify(links_unusable(listing.skipped), false);
+                    app.session.say(Note::loss(LossCode::DroppedCatalogLink, links_unusable(listing.skipped)));
                 }
                 if listing.omitted > 0 {
                     let note = if listing.omitted == 1 {
@@ -778,7 +778,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                             &[("n", &listing.omitted.to_string())],
                         )
                     };
-                    app.session.notify(note, false);
+                    app.session.say(Note::loss(LossCode::DroppedOverLimit, note));
                 }
                 let c = listing.links;
                 st.node_reach = Some(reach);
@@ -846,10 +846,10 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     }
     if walk.refused() > 0 {
-        app.session.notify(links_refused(walk.refused()), false);
+        app.session.say(Note::loss(LossCode::DroppedCatalogLink, links_refused(walk.refused())));
     }
     if walk.skipped() > 0 {
-        app.session.notify(links_unusable(walk.skipped()), false);
+        app.session.say(Note::loss(LossCode::DroppedCatalogLink, links_unusable(walk.skipped())));
     }
     let (complete, reads, failed, cut, refused, skipped, received) =
         (walk.complete(), walk.reads, walk.failed, walk.cut, walk.refused(), walk.skipped(), walk.items().len());
@@ -5442,6 +5442,7 @@ pub(crate) mod tests {
             assert_eq!(app.session.notices_since(mark).len(), usize::from(skipped));
             if skipped {
                 assert!(app.session.notices_since(mark)[0].text.contains("2 catalog links were left out"));
+                assert_eq!(app.session.notices_since(mark)[0].loss(), Some(LossCode::DroppedCatalogLink));
                 assert!(app.ui.stac.info.as_deref().unwrap().contains("2 catalog links were skipped"));
             }
             let mark = app.session.notice_mark();
@@ -5515,8 +5516,13 @@ pub(crate) mod tests {
         assert_eq!(app.ui.stac.children.len(), 2000);
         let notices = app.session.notices_since(mark);
         assert_eq!(notices.len(), 3);
-        assert!(notices.iter().any(|n| n.text.contains("1 catalog link was refused")));
-        assert!(notices.iter().any(|n| n.text.contains("1 catalog link was left out because its address")));
+        for (text, code) in [
+            ("1 catalog link was refused", LossCode::DroppedCatalogLink),
+            ("1 catalog link was left out because its address", LossCode::DroppedCatalogLink),
+            ("1 catalog link was left out because the listing limit was reached", LossCode::DroppedOverLimit),
+        ] {
+            assert!(notices.iter().any(|n| n.text.contains(text) && n.loss() == Some(code)), "{text}");
+        }
     }
 
     /// A public item, as a search of `https://stac.example/api` found it: with its own address when `own`.
@@ -5916,6 +5922,8 @@ pub(crate) mod tests {
     /// A listing says the collections without an id and those past its limit, and a whole one nothing (#6560).
     #[test]
     fn a_stac_listing_says_the_collections_it_leaves_out() {
+        let _turn = crate::fetching::turn();
+        use egui_kittest::kittest::Queryable;
         for (count, unnamed, expected) in [
             (2000, 0, vec![]),
             (
@@ -5932,22 +5940,37 @@ pub(crate) mod tests {
                 ],
             ),
         ] {
-            let mut app = RustGisApp::with_sample();
             let mut entries: Vec<_> = (0..count).map(|i| json!({"id": format!("c{i}")})).collect();
             entries.extend(vec![json!({"title": "no id"}); unnamed]);
-            let slot = Slot::default();
-            *slot.lock().unwrap() = Some(Ok(cache::Fetched {
-                bytes: json!({"collections": entries}).to_string().into_bytes(),
-                validators: Default::default(),
-                origin: Origin::named("https://stac.example/collections"),
-            }));
-            app.ui.stac.waiting_opened = app.session.opened;
-            app.ui.stac.waiting = Some((Asked::Collections("https://stac.example".into()), slot));
+            let answer = json!({"collections": entries}).to_string().into_bytes();
+            // The map asks for its basemap too.
+            cache::set_fetcher(move |url, done| {
+                done(if url.contains("stac.example/collections") { Ok(answer.clone()) } else { Err("not in this test".into()) });
+            });
+            let mut app = RustGisApp::with_sample();
+            app.run("ui.dialog", json!({"name": "stac"})).unwrap();
+            app.ui.stac.api = "https://stac.example".into();
             let mark = app.session.notice_mark();
-            poll(&mut app, &egui::Context::default());
+            // The pane's boxes for the API and the collection have no name of their own.
+            let mut h = egui_kittest::Harness::builder()
+                .with_accessibility_check(false)
+                .with_size(egui::vec2(1200.0, 900.0))
+                .with_max_steps(64)
+                .build_ui_state(
+                    |ui, app: &mut RustGisApp| {
+                        app.logic(ui.ctx());
+                        app.ui(ui);
+                    },
+                    app,
+                );
+            h.run_steps(6);
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Collections").click();
+            h.run_steps(4);
+            let app = h.state();
             assert_eq!(app.ui.stac.collections.len(), 2000);
-            let said: Vec<_> = app.session.notices_since(mark).iter().map(|n| (n.text.to_string(), n.loss())).collect();
-            let codes = [Some(LossCode::DroppedCatalogLink), Some(LossCode::DroppedOverLimit)];
+            let notices = app.session.notices_since(mark);
+            let said: Vec<_> = notices.iter().filter(|n| n.text.contains("collection")).map(|n| (n.text.to_string(), n.loss())).collect();
+            let codes = [Some(LossCode::DroppedCollection), Some(LossCode::DroppedOverLimit)];
             let expected: Vec<_> = expected.into_iter().map(String::from).zip(codes).collect();
             assert_eq!(said, expected, "{count} {unnamed}");
         }
