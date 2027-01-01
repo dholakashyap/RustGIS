@@ -5,8 +5,8 @@ loss_codes! {
     DroppedCatalogLink => (
         "dropped.catalog-link",
         Dropped,
-        "A STAC catalog link was left out because its address was missing or unusable, or the catalog was not allowed to reach it.",
-        "Check the catalog's links. Use short, valid HTTP or HTTPS addresses that the catalog is allowed to reach.",
+        "A STAC catalog link was left out because its address was missing or unusable, or the catalog was not allowed to reach it, or a collection of a STAC API because it has no id.",
+        "Check the catalog's links. Use short, valid HTTP or HTTPS addresses that the catalog is allowed to reach. Give each collection of an API an id.",
         "listing collections, searching a static STAC catalog or browsing a saved STAC connection.",
     ),
     DroppedLegend => (

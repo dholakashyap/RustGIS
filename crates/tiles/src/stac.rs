@@ -575,18 +575,37 @@ fn json(bytes: &[u8]) -> Result<Value, String> {
 /// How much of a document is parsed between two looks at Cancel.
 const CHECK_EVERY: usize = 64 << 10;
 
-/// The collections in an API's `/collections` answer.
-pub fn parse_collections(bytes: &[u8]) -> Result<Vec<Collection>, String> {
+/// An API's collections, and how many of them the listing leaves out.
+#[derive(Debug, Default)]
+pub struct CollectionListing {
+    /// The first `MAX_COLLECTIONS` with an id, in the answer's order.
+    pub collections: Vec<Collection>,
+    /// Entries without an id, which can't be searched.
+    pub skipped: usize,
+    /// Collections with an id past the limit.
+    pub omitted: usize,
+}
+
+/// The collections in an API's `/collections` answer. Every entry is passed over, to count those left
+/// out, with looks at Cancel.
+pub fn parse_collections(bytes: &[u8]) -> Result<CollectionListing, String> {
     let v = json(bytes)?;
     let list = v.get("collections").and_then(Value::as_array).ok_or("the answer has no collections (is this a STAC API?)")?;
-    Ok(list
-        .iter()
-        .take(MAX_COLLECTIONS)
-        .filter_map(|c| {
-            let id = text(c.get("id"));
-            (!id.is_empty()).then(|| Collection { title: text(c.get("title")), id })
-        })
-        .collect())
+    let mut listing = CollectionListing::default();
+    for (i, c) in list.iter().enumerate() {
+        if i % catalog::LOOK_EVERY == 0 {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        let id = text(c.get("id"));
+        if id.is_empty() {
+            listing.skipped += 1;
+        } else if listing.collections.len() == MAX_COLLECTIONS {
+            listing.omitted += 1;
+        } else {
+            listing.collections.push(Collection { title: text(c.get("title")), id });
+        }
+    }
+    Ok(listing)
 }
 
 /// The items of a search's answer (an ItemCollection), and the address of its next page. `from`
@@ -1685,10 +1704,22 @@ mod tests {
     fn answers() {
         let cols =
             br#"{"collections": [{"id": "sentinel-2-l2a", "title": "Sentinel-2 Level-2A"}, {"title": "no id"}, {"id": "cop-dem-glo-30"}]}"#;
-        let c = parse_collections(cols).unwrap();
+        let listing = parse_collections(cols).unwrap();
+        assert_eq!((listing.skipped, listing.omitted), (1, 0));
+        let c = listing.collections;
         assert_eq!(c.len(), 2);
         assert_eq!((c[0].id.as_str(), c[0].title.as_str()), ("sentinel-2-l2a", "Sentinel-2 Level-2A"));
         assert!(parse_collections(b"[]").is_err() && parse_collections(b"<html>").is_err());
+        // An entry without an id takes no place in the list, and one past the limit counts as without an id.
+        for (past, unnamed) in [(0, 0), (0, 3), (1, 0), (500, 3)] {
+            let mut entries: Vec<Value> = (0..MAX_COLLECTIONS + past).map(|i| serde_json::json!({"id": format!("c{i}")})).collect();
+            for at in [0, MAX_COLLECTIONS / 2, entries.len() + 2].into_iter().take(unnamed) {
+                entries.insert(at, serde_json::json!({"title": "no id", "id": 7}));
+            }
+            let listing = parse_collections(serde_json::json!({"collections": entries}).to_string().as_bytes()).unwrap();
+            assert_eq!((listing.collections.len(), listing.skipped, listing.omitted), (MAX_COLLECTIONS, unnamed, past));
+            assert_eq!(listing.collections[MAX_COLLECTIONS - 1].id, format!("c{}", MAX_COLLECTIONS - 1));
+        }
         let page = br#"{"type": "FeatureCollection", "features": [
             {"type": "Feature", "id": "S2A_1", "collection": "sentinel-2-l2a", "bbox": [7, 46, 8, 47],
              "geometry": {"type": "Polygon", "coordinates": [[[7, 46], [8, 46], [8, 47], [7, 47], [7, 46]]]},

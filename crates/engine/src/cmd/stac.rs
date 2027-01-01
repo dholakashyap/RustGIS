@@ -170,9 +170,12 @@ impl Listed {
             }
             return Ok(Listed { out, links });
         }
-        let c = stac::parse_collections(bytes)?;
-        let out = json!({"count": c.len(), "collections": c.iter().map(|c| json!({"id": c.id, "title": c.title})).collect::<Vec<_>>()});
-        Ok(Listed { out, links: CatalogLosses::default() })
+        let stac::CollectionListing { collections: c, skipped, omitted } = stac::parse_collections(bytes)?;
+        let mut out = json!({"count": c.len(), "collections": c.iter().map(|c| json!({"id": c.id, "title": c.title})).collect::<Vec<_>>()});
+        if skipped > 0 || omitted > 0 {
+            out["truncated"] = json!(true);
+        }
+        Ok(Listed { out, links: CatalogLosses { unnamed_collections: skipped, omitted_collections: omitted, ..Default::default() } })
     }
 
     fn say(self, s: &mut Session) -> Value {
@@ -232,7 +235,7 @@ pub(super) fn collections_json(s: &mut Session, api: &str, bytes: &[u8]) -> CmdR
     Listed::parse(api, bytes, &crate::render::rustgis_tiles::address::Origin::named(api)).map(|listed| listed.say(s))
 }
 
-/// Links a static catalog left out. Keep the counts until the command lands, separate
+/// Links a static catalog left out, and collections an API's list did. Keep the counts until the command lands, separate
 /// from the search API's warnings about sorting and pagination.
 #[derive(Default)]
 pub(super) struct CatalogLosses {
@@ -240,6 +243,10 @@ pub(super) struct CatalogLosses {
     pub skipped: usize,
     pub omitted: usize,
     pub unusable_nodes: usize,
+    /// Collections of an API without an id.
+    pub unnamed_collections: usize,
+    /// Collections of an API past the listing limit.
+    pub omitted_collections: usize,
 }
 
 impl CatalogLosses {
@@ -270,6 +277,18 @@ impl CatalogLosses {
             self.unusable_nodes,
             "{n} catalog link was left out because its node address is too long or contains control characters",
             "{n} catalog links were left out because their node addresses are too long or contain control characters",
+        );
+        say(
+            LossCode::DroppedCatalogLink,
+            self.unnamed_collections,
+            "{n} collection was left out because it has no id",
+            "{n} collections were left out because they have no id",
+        );
+        say(
+            LossCode::DroppedOverLimit,
+            self.omitted_collections,
+            "{n} collection was left out because the listing limit was reached",
+            "{n} collections were left out because the listing limit was reached",
         );
     }
 }

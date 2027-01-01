@@ -23,6 +23,7 @@ use serde_json::json;
 use crate::{RustGisApp, Slot, i18n};
 use rustgis_engine::cmd::stac_area::{Loaded, Prepared};
 use rustgis_engine::data::Geometry;
+use rustgis_engine::data::loss::{LossCode, Note};
 use rustgis_engine::geom::Coord;
 
 type Answer = Slot<Result<cache::Fetched, String>>;
@@ -682,7 +683,13 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     let previous = st.info.take();
     match asked {
         Asked::Collections(api) => match r.and_then(|f| stac::parse_collections(&f.bytes)) {
-            Ok(c) => {
+            Ok(stac::CollectionListing { collections: c, skipped, omitted }) => {
+                if skipped > 0 {
+                    app.session.say(Note::loss(LossCode::DroppedCatalogLink, collections_unnamed(skipped)));
+                }
+                if omitted > 0 {
+                    app.session.say(Note::loss(LossCode::DroppedOverLimit, collections_omitted(omitted)));
+                }
                 st.info = Some(i18n::fmt("{n} collections", &[("n", &c.len().to_string())]));
                 st.collections = c.into_iter().map(|c| (c.id, c.title)).collect();
                 st.listed = api;
@@ -3443,6 +3450,24 @@ fn links_refused(n: usize) -> String {
     }
 }
 
+/// The notice of `n` collections of an API left out for having no id, one or several.
+fn collections_unnamed(n: usize) -> String {
+    if n == 1 {
+        i18n::fmt("1 collection was left out because it has no id", &[])
+    } else {
+        i18n::fmt("{n} collections were left out because they have no id", &[("n", &n.to_string())])
+    }
+}
+
+/// The notice of `n` collections of an API left out past the listing limit, one or several.
+fn collections_omitted(n: usize) -> String {
+    if n == 1 {
+        i18n::fmt("1 collection was left out because the listing limit was reached", &[])
+    } else {
+        i18n::fmt("{n} collections were left out because the listing limit was reached", &[("n", &n.to_string())])
+    }
+}
+
 /// The notice of `n` catalog links left out for an address that can't be used, one or several.
 fn links_unusable(n: usize) -> String {
     if n == 1 {
@@ -5886,6 +5911,46 @@ pub(crate) mod tests {
         poll(&mut app, &ctx);
         assert!(app.ui.stac.waiting.is_none());
         assert!(app.ui.stac.collections.is_empty(), "stale listing must not populate the new project's STAC panel");
+    }
+
+    /// A listing says the collections without an id and those past its limit, and a whole one nothing (#6560).
+    #[test]
+    fn a_stac_listing_says_the_collections_it_leaves_out() {
+        for (count, unnamed, expected) in [
+            (2000, 0, vec![]),
+            (
+                2001,
+                1,
+                vec!["1 collection was left out because it has no id", "1 collection was left out because the listing limit was reached"],
+            ),
+            (
+                2500,
+                2,
+                vec![
+                    "2 collections were left out because they have no id",
+                    "500 collections were left out because the listing limit was reached",
+                ],
+            ),
+        ] {
+            let mut app = RustGisApp::with_sample();
+            let mut entries: Vec<_> = (0..count).map(|i| json!({"id": format!("c{i}")})).collect();
+            entries.extend(vec![json!({"title": "no id"}); unnamed]);
+            let slot = Slot::default();
+            *slot.lock().unwrap() = Some(Ok(cache::Fetched {
+                bytes: json!({"collections": entries}).to_string().into_bytes(),
+                validators: Default::default(),
+                origin: Origin::named("https://stac.example/collections"),
+            }));
+            app.ui.stac.waiting_opened = app.session.opened;
+            app.ui.stac.waiting = Some((Asked::Collections("https://stac.example".into()), slot));
+            let mark = app.session.notice_mark();
+            poll(&mut app, &egui::Context::default());
+            assert_eq!(app.ui.stac.collections.len(), 2000);
+            let said: Vec<_> = app.session.notices_since(mark).iter().map(|n| (n.text.to_string(), n.loss())).collect();
+            let codes = [Some(LossCode::DroppedCatalogLink), Some(LossCode::DroppedOverLimit)];
+            let expected: Vec<_> = expected.into_iter().map(String::from).zip(codes).collect();
+            assert_eq!(said, expected, "{count} {unnamed}");
+        }
     }
 
     /// Static-catalog walks and search-area preparations from a previous project are dropped on
