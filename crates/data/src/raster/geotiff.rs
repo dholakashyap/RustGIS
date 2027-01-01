@@ -5078,21 +5078,32 @@ mod tests {
     fn a_fraction_in_an_integer_raster_is_kept() {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
         let (rgb, rgba) = (ColorHint::Rgb { alpha: false }, ColorHint::Rgb { alpha: true });
-        for (case, color, count) in [("grey", ColorHint::Gray, 1), ("RGB", rgb.clone(), 3), ("RGBI", rgb, 4), ("RGBA", rgba, 4)] {
+        // `seen` is whether the alpha draws the cell with the fraction: the statistics leave it out otherwise.
+        for (case, color, count, seen) in [
+            ("grey", ColorHint::Gray, 1, true),
+            ("RGB", rgb.clone(), 3, true),
+            ("RGBI", rgb, 4, true),
+            ("RGBA", rgba.clone(), 4, true),
+            ("RGBA, see-through", rgba, 4, false),
+            ("grey and alpha", ColorHint::GrayAlpha, 2, true),
+            ("grey and alpha, see-through", ColorHint::GrayAlpha, 2, false),
+        ] {
+            let alpha = matches!(color, ColorHint::Rgb { alpha: true } | ColorHint::GrayAlpha);
+            let band = count - 1 - usize::from(alpha);
             for (dt, opaque) in [("UInt8", 255.0), ("UInt16", 65_535.0)] {
                 for measured in [true, false] {
                     let raster = |cell: f32| {
                         let mut bands = vec![vec![1.0, 2.0, 10.0, 20.0]; count];
-                        bands[count - 1][2] = cell;
-                        if case == "RGBA" {
-                            bands[2][2] = cell;
-                            bands[3] = vec![opaque; 4];
+                        bands[band][2] = cell;
+                        if alpha {
+                            bands[count - 1] = vec![opaque; 4];
+                            bands[count - 1][2] = if seen { opaque } else { 0.0 };
                         }
                         let make = if measured { Raster::new } else { Raster::unmeasured };
                         make("m", 4, 1, bands, gt, Crs::LonLat, Some(0.0), color.clone(), dt).unwrap()
                     };
                     // With an alpha channel, that marks the empty pixels instead of a no-data value.
-                    let nodata = (case != "RGBA").then_some(0.0);
+                    let nodata = (!alpha).then_some(0.0);
                     let no_data = super::super::ExportOptions { nodata, ..Default::default() };
                     for (writer, bytes) in [
                         ("write", write(&raster(10.5), 0).unwrap()),
@@ -5101,7 +5112,6 @@ mod tests {
                         ("cog", super::super::cogwrite::write(&raster(10.5), 0).unwrap()),
                     ] {
                         let back = read(std::io::Cursor::new(bytes), "back").unwrap();
-                        let band = if case == "RGBA" { 2 } else { count - 1 };
                         let at = format!("{case}, {dt}, measured {measured}, {writer}");
                         assert_eq!((back.data_type.as_str(), back.bands[band].data[2]), ("Float32", 10.5), "{at}");
                     }

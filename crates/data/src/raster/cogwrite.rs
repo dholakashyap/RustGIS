@@ -684,7 +684,7 @@ fn colour_plan(r: &Raster, bands: Vec<usize>, has_alpha: bool) -> Result<Plan> {
     let float_alpha = has_alpha && super::alpha_max(&r.data_type) == 1.0;
     // An alpha band that can't share the colour bands' type keeps its place in a float file rather
     // than being dropped.
-    let mut whole = sample_of(r, color_bands).filter(|s| !has_alpha || sample_of(r, &bands) == Some(*s));
+    let mut whole = sample_of(r, &bands);
     if whole.is_some()
         && float_alpha
         && let Some(a) = bands.last()
