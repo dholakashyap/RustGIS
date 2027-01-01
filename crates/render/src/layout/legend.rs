@@ -1819,7 +1819,21 @@ fn every_class(l: &rustgis_map::Layer) -> Vec<LegendEntry> {
 /// diagram's categories. Empty for a layer with none of these, whose row bears its name.
 pub fn class_row_labels(l: &rustgis_map::Layer) -> Vec<String> {
     // A heat map or bins are listed by their colour bar, which has no classes.
-    if !legend_lists(l) || ColourBar::of(l).is_some() {
+    if ColourBar::of(l).is_some() { Vec::new() } else { listed_labels(l) }
+}
+
+/// [`class_row_labels`], with those the colour bar of a heat map or bins takes the place of: what a legend lists
+/// once the layer's points are drawn again.
+pub fn class_row_labels_of_points(l: &rustgis_map::Layer) -> Vec<String> {
+    // A copy shares its features.
+    let mut points = l.clone();
+    points.aggregation = None;
+    listed_labels(&points)
+}
+
+/// The labels [`class_row_labels`] gives a layer its legend lists by symbols.
+fn listed_labels(l: &rustgis_map::Layer) -> Vec<String> {
+    if !legend_lists(l) {
         return Vec::new();
     }
     let mut entries = every_class(l);

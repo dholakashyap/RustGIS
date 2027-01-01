@@ -2,6 +2,7 @@
 
 use super::*;
 use rustgis_map::layout::LEGEND_LEVEL_SIZE;
+use std::collections::HashSet;
 
 pub(in crate::cmd::layout) const ONLY_LEGEND_COLUMNS: &str = "only legends have columns";
 /// A legend's layer names given to another element.
@@ -1038,6 +1039,57 @@ pub(in crate::cmd::layout) fn legend_map<'m>(input: &'m impl crate::cmd::InputSo
         _ => return Err("the legend's frame isn't a map frame".into()),
     };
     s.project.maps.iter().find(|m| m.is_called(map_name)).ok_or_else(|| format!("no map '{map_name}'"))
+}
+
+/// Says how many layouts' legends keep settings for the classes or patches of a layer now drawn as
+/// a heat map or bins, which its colour bar has no place for (#6580). They stay in the project and apply
+/// again once the points are drawn. Called by `layer.aggregation`, which alone can come second:
+/// `layout.update` refuses these settings for a layer listed by a bar.
+pub(in crate::cmd) fn bar_settings_notice(s: &mut Session, id: u32) {
+    let text = s.map().layer(id).filter(|l| l.bins_points()).and_then(|l| {
+        // Another layer of the name that lists its classes takes the settings too.
+        let map = s.map();
+        if map.layers.iter().any(|o| o.name.eq_ignore_ascii_case(&l.name) && !o.bins_points()) {
+            return None;
+        }
+        let classes: HashSet<String> = rustgis_render::layout::class_row_labels_of_points(l).into_iter().collect();
+        let keeps = |layout: &Layout, kind: &ElementKind| {
+            let ElementKind::Legend { frame, .. } = kind else { return false };
+            let shows = matches!(layout.element(*frame).map(|e| &e.kind), Some(ElementKind::MapFrame { map: of, .. }) if map.is_called(of));
+            shows && keeps_class_settings(kind, &l.name, &classes)
+        };
+        let legends = s.project.layouts.iter().flat_map(|layout| layout.elements.iter().filter(|e| keeps(layout, &e.kind))).count();
+        let (legends, keep) = match legends {
+            0 => return None,
+            1 => ("a layout legend".to_string(), "keeps"),
+            n => (format!("{n} layout legends"), "keep"),
+        };
+        Some(format!(
+            "Layer '{}': {legends} {keep} settings for its classes or patches, which don't show while its points are {}; they apply again once the points are drawn",
+            crate::project::short_name(&l.name),
+            crate::cmd::diagram::aggregated_as(l)
+        ))
+    });
+    if let Some(text) = text {
+        s.notify(text, false);
+    }
+}
+
+/// Whether a legend that lists the layer named `name` has a setting that changes one of its class
+/// rows, which bear the labels `classes`, or its patch. A setting for a class the layer doesn't
+/// list changes none.
+fn keeps_class_settings(kind: &ElementKind, name: &str, classes: &HashSet<String>) -> bool {
+    let ElementKind::Legend { exclude, class_labels, hidden_classes, headings, class_details, patches, .. } = kind else { return false };
+    let named = |n: &String| n.eq_ignore_ascii_case(name);
+    !exclude.iter().any(named)
+        && (class_labels.of(name).is_some_and(|c| c.iter().any(|(class, text)| classes.contains(class) && !text.trim().is_empty()))
+            || hidden_classes.of(name).is_some_and(|c| c.iter().any(|class| classes.contains(class)))
+            || headings.list.iter().any(|h| h.classes.iter().any(|(n, c)| named(n) && c.iter().any(|class| classes.contains(class))))
+            || class_details.of(name).is_some_and(|c| c.iter().any(|(class, d)| classes.contains(class) && !d.is_blank()))
+            || patches.of(name).is_some_and(|p| match p {
+                LayerPatches::Layer(p) => !p.is_empty(),
+                LayerPatches::Classes(c) => c.iter().any(|(class, p)| classes.contains(class) && !p.is_empty()),
+            }))
 }
 
 /// The name of the layer `n` (any case) of a legend's `map`, as the map spells it: one of its

@@ -92,3 +92,72 @@ fn a_patch_kept_from_before_a_heat_map_or_bins_can_be_taken_away() {
     a_kept_patch_can_be_taken_away("heatmap");
     a_kept_patch_can_be_taken_away("hexagon");
 }
+
+/// What changing the sample's Cities to `shape` says of the settings legends keep for them.
+fn said(s: &mut Session, shape: &str) -> Vec<String> {
+    let mark = s.notice_mark();
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": shape})).unwrap();
+    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("layout legend")).collect()
+}
+
+/// The notice of `legends` for points `drawn` another way.
+fn hidden(legends: &str, drawn: &str) -> [String; 1] {
+    [format!(
+        "Layer 'Cities': {legends} settings for its classes or patches, which don't show while its points are {drawn}; they apply again once the points are drawn"
+    )]
+}
+
+/// A change to a heat map or bins says that what a legend keeps for the layer's classes, or its patch, no
+/// longer shows (#6580), whichever setting it is.
+#[test]
+fn a_change_to_a_heat_map_or_bins_says_the_class_settings_that_stop_showing() {
+    for given in [
+        json!({"classLabels": {"Cities": {"Abidjan": "A"}}}),
+        json!({"hiddenClasses": {"Cities": ["Abidjan"]}}),
+        json!({"classDetails": {"Cities": {"Abidjan": {"title": "A"}}}}),
+        json!({"headings": [{"text": "West", "classes": {"Cities": ["Abidjan"]}}]}),
+        json!({"patches": {"Cities": {"Abidjan": {"fill": "#ff0000"}}}}),
+        json!({"patches": {"Cities": {"fill": "#ff0000"}}}),
+    ] {
+        let (mut s, legend) = laid_out("heatmap");
+        s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+        assert!(said(&mut s, "none").is_empty());
+        // Nothing is kept for the classes yet.
+        assert!(said(&mut s, "heatmap").is_empty(), "{given}");
+        assert!(said(&mut s, "none").is_empty());
+        let mut params = given.clone();
+        params["element"] = json!(legend);
+        s.run("layout.update", &params).unwrap();
+        // Clusters and displaced points keep their classes in the legend.
+        assert!(said(&mut s, "cluster").is_empty(), "{given}");
+        assert!(said(&mut s, "displacement").is_empty(), "{given}");
+        for (shape, drawn) in [("heatmap", "drawn as a heat map"), ("hexagon", "aggregated into bins"), ("square", "aggregated into bins")]
+        {
+            assert!(said(&mut s, "none").is_empty());
+            assert_eq!(said(&mut s, shape), hidden("a layout legend keeps", drawn), "{given}");
+        }
+    }
+}
+
+/// Every layout's legends count, but not one that leaves the layer out, one of another map, or what is
+/// kept for a class the layer no longer has.
+#[test]
+fn only_the_legends_that_listed_the_classes_are_counted() {
+    let (mut s, legend) = laid_out("hexagon");
+    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "none"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+    let hide = json!({"element": legend, "hiddenClasses": {"Cities": ["Abidjan"]}});
+    s.run("layout.update", &hide).unwrap();
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    let second = s.project.layouts[1].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id;
+    s.run("layout.update", &json!({"element": second, "patches": {"Cities": {"fill": "#ff0000"}}})).unwrap();
+    let heat = "drawn as a heat map";
+    assert_eq!(said(&mut s, "heatmap"), hidden("2 layout legends keep", heat));
+    said(&mut s, "none");
+    s.run("layout.update", &json!({"element": second, "exclude": ["Cities"]})).unwrap();
+    assert_eq!(said(&mut s, "heatmap"), hidden("a layout legend keeps", heat));
+    said(&mut s, "none");
+    // In one symbol, no class is left that the first legend could hide.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "single"})).unwrap();
+    assert!(said(&mut s, "heatmap").is_empty());
+}

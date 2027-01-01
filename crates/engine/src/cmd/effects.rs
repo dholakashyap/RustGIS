@@ -766,6 +766,7 @@ pub fn commands() -> Vec<C> {
             }
             super::diagram::hidden_notice(s, id);
             super::layer::size_hidden_notice(s, id);
+            super::layout::bar_settings_notice(s, id);
             Ok(r)
         })
         .roles(&[])
