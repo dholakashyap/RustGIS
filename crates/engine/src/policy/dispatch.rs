@@ -313,6 +313,7 @@ impl Session {
                 | "raster.scaled"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "layer.styleRoads"
                 | "map.checkColors"
                 | "analysis.route"
                 | "analysis.simulate"
