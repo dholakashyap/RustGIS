@@ -240,7 +240,11 @@ fn answer(job: &Job) -> CmdResult {
                 }
             }
             if l.is_streamed() {
-                skip(&mut not_checked, None, "it is read in place: only the classes of the features read for the view were compared");
+                skip(
+                    &mut not_checked,
+                    None,
+                    "it is read in place: only the features read for the view were compared. \"touching\" is null for polygons where none of those touch",
+                );
             }
             let kind = l.geometry_type();
             if [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon].into_iter().any(|k| k != kind && l.has_geometry(k)) {
@@ -268,6 +272,10 @@ fn answer(job: &Job) -> CmdResult {
                     None,
                     "it has too many polygons or corners to look at them all for those that touch: \"touching\" is null where that isn't known. A layer with only a part of them can be checked for it",
                 );
+            }
+            if l.is_streamed() {
+                // Polygons that weren't read may touch.
+                pairs.iter_mut().filter(|p| p.touching == Some(false)).for_each(|p| p.touching = None);
             }
         }
     }
@@ -403,13 +411,11 @@ fn class(l: &Layer, row: usize, key: Option<usize>, classer: &Classer, opacity: 
             let fills = fills.unwrap_or(&l.fill_layers);
             stacked_fills(&mut made, l, &symbol, if fills.is_empty() { &plain } else { fills }, paper);
             if made.colors.is_empty() {
-                let drawn = |s: &&LineStroke| s.width.map_or(by_width || symbol.stroke_width > 0.0, |w| w > 0.0);
-                let color = if strokes.is_empty() {
-                    (by_width || symbol.stroke_width > 0.0).then_some(symbol.stroke)
+                if strokes.is_empty() {
+                    single((by_width || symbol.stroke_width > 0.0).then_some(symbol.stroke), &mut made);
                 } else {
-                    strokes.iter().rfind(drawn).map(|top| top.color.unwrap_or(symbol.stroke))
-                };
-                single(color, &mut made);
+                    stacked_strokes(&mut made, l, &symbol, strokes, paper);
+                }
                 // An outline is a stack of strokes too, with all a line can have.
                 made.unknown = made.unknown.or_else(|| more_than_a_colour(strokes));
             }
@@ -449,8 +455,8 @@ fn in_order<T>(l: &Layer, stack: &[T], level: impl Fn(&T) -> Option<u8>) -> Vec<
     order
 }
 
-/// The strokes of a line, the lowest first: what each looks like on those under it. One that lies
-/// within a wider opaque one over it, or an equally wide one, isn't seen.
+/// The strokes of a line or an outline, the lowest first: what each looks like on those under it.
+/// One that lies within a wider opaque one over it, or an equally wide one, isn't seen.
 fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[LineStroke], paper: Rgba) {
     struct Seen {
         color: Rgba,

@@ -1,5 +1,6 @@
 //! `map.checkColors`: the classes of a layer that are hard to tell apart (#6286).
 
+use super::common::layer_fixtures::view_of;
 use super::common::{new_session, world};
 use super::*;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
@@ -340,6 +341,17 @@ fn a_style_that_cannot_be_judged_is_named() {
     ] {
         assert_eq!(outlined(stroke), (vec![], vec![(json!("b"), why.to_string())]));
     }
+    // An outline is a stack as a line is: what a clear stroke lies on is seen, and so is a casing.
+    let mut stacked = |strokes: Value| {
+        if let Renderer::Unique { class_strokes, .. } = &mut s.map_mut().layer_mut(id).unwrap().renderer {
+            class_strokes.insert("b".into(), serde_json::from_value(strokes).unwrap());
+            class_strokes
+                .insert("c".into(), serde_json::from_value(json!([{"color": red, "width": 3.0}, {"color": BLUE, "width": 1.0}])).unwrap());
+        }
+        pairs(&check(&mut s, json!({})))
+    };
+    assert_eq!(stacked(json!([{"color": BLUE, "width": 1.0}, {"color": clear, "width": 2.0}])), [pair("b", "c")]);
+    assert_eq!(stacked(json!([{"color": Rgba::rgb(255, 255, 255), "width": 3.0}, {"color": BLUE, "width": 1.0}])), []);
     let changes: [(fn(&mut rustgis_map::Layer), &str); 5] = [
         (|l| l.symbol_by.fill = Some("'#ff0000'".into()), "it is coloured by an expression"),
         (|l| l.blend = rustgis_map::effects::Blend::Multiply, "it is blended with what is under it"),
@@ -402,4 +414,29 @@ fn wrong_parameters_are_refused() {
         let e = s.run("map.checkColors", &p).unwrap_err();
         assert!(e.contains(why), "{p}: {e}");
     }
+}
+
+/// A layer read in place holds the view's features only: that none of those touch doesn't say that
+/// the classes don't.
+#[test]
+fn touching_is_not_ruled_out_in_a_layer_read_in_place() {
+    let mut ds = Dataset::new("land", GeometryType::Polygon, vec![Field::new("use", FieldType::Text)]);
+    for (value, x) in [("a", 0.0), ("b", 1.0), ("c", 20.0)] {
+        ds.push(Some(square(x, 0.0, 1.0)), vec![Cell::Text(value.into())]);
+    }
+    let path = std::env::temp_dir().join(format!("rustgis-check-colors-{}.fgb", std::process::id()));
+    std::fs::write(&path, rustgis_data::source::fgb::write(&ds).unwrap()).unwrap();
+    let mut s = paper();
+    let id = s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].clone();
+    let v = view_of(&mut s, rustgis_geom::Extent::new(-30.0, -30.0, 30.0, 30.0));
+    rustgis_engine::render::render_png(s.map_mut(), &v).unwrap();
+    s.run("layer.symbology", &json!({"layer": id, "type": "unique", "field": "use"})).unwrap();
+    if let Renderer::Unique { classes, .. } = &mut s.map_mut().layers[0].renderer {
+        classes.iter_mut().for_each(|c| c.1.fill = BLUE);
+    }
+    let found = check(&mut s, json!({"layer": id}));
+    std::fs::remove_file(&path).ok();
+    let touching: Vec<&Value> = found["problems"].as_array().unwrap().iter().map(|p| &p["touching"]).collect();
+    assert_eq!((pairs(&found)[0].clone(), touching), (pair("a", "b"), vec![&json!(true), &Value::Null, &Value::Null]), "{found}");
+    assert!(found["notChecked"][0]["reason"].as_str().unwrap().starts_with("it is read in place"), "{found}");
 }

@@ -1325,7 +1325,8 @@ done about it. `problemCount` counts all of them, also past `limit`. `notChecked
 judge, and why: a layer that isn't drawn by Unique Values, or is coloured by an expression, blended,
 extruded or drawn as a heat map; a class drawn with a gradient or an image; and a see-through layer
 over others, whose classes are compared on the map's background. In a layer of more than 2 million
-polygons (fewer when little memory is free), or with very many corners, `touching` is `null` where it could not be looked up. It doesn't
+polygons (fewer when little memory is free), or with very many corners, `touching` is `null` where it could not be looked up. So
+it is in a layer read in place, where only the features read for the view are compared. It doesn't
 compare the layer with what is under it. It judges the symbols' colours, not the drawn pixels, and is
 no certificate of conformance. Example: `map.checkColors={"layer": "Land use"}` answers, say,
 `{"problems": [{"check": "alike", "layer": "Land use", "layerId": 3, "class": "Farm", "color":
