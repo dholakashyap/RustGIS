@@ -44,10 +44,10 @@ fn check(s: &mut Session, p: Value) -> Value {
 /// strip reaches one of the other class.
 fn strips(s: &mut Session, n: usize, corners: usize) {
     let strip = |i: usize| {
-        let y = i as f64 + if i % 2 == 0 { 0.0 } else { n as f64 * 2.0 };
+        let y = i as f64 + if i.is_multiple_of(2) { 0.0 } else { n as f64 * 2.0 };
         let wave = |k: usize, up: f64| Coord::new(k as f64 * 10.0 / corners as f64, y + up + (k % 2) as f64 * 0.1);
         let ring = (0..=corners).map(|k| wave(k, 0.0)).chain((0..=corners).rev().map(|k| wave(k, 0.3))).chain([wave(0, 0.0)]).collect();
-        (if i % 2 == 0 { "a" } else { "b" }, Geometry::Polygon(vec![vec![ring]]))
+        (if i.is_multiple_of(2) { "a" } else { "b" }, Geometry::Polygon(vec![vec![ring]]))
     };
     land(s, (0..n).map(strip).collect());
 }
@@ -62,7 +62,7 @@ fn more_than_can_be_looked_at_is_said_and_touching_is_not_known() {
     assert!(found["notChecked"][0]["reason"].as_str().unwrap().starts_with("it has too many polygons or corners"), "{found}");
     // And one with more polygons than are looked at.
     let shapes =
-        (0..5_002).map(|i| (if i % 2 == 0 { "a" } else { "b" }, square(i as f64 * 2.0 % 300.0 - 150.0, (i / 150) as f64 * 2.0, 1.0)));
+        (0..5_002).map(|i| (if i.is_multiple_of(2) { "a" } else { "b" }, square(i as f64 * 2.0 % 300.0 - 150.0, (i / 150) as f64 * 2.0, 1.0)));
     land(&mut s, shapes.collect());
     assert_eq!(check(&mut s, json!({}))["problems"][0]["touching"], Value::Null);
 }
