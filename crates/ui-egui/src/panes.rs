@@ -12,6 +12,7 @@ use rustgis_engine::cmd::layer::hidden_fill_opacity;
 use rustgis_engine::data::GeometryType;
 use rustgis_engine::map::effects::{HeatMap, bin_colour, heat_colour};
 use rustgis_engine::map::fills::FillLayer;
+use rustgis_engine::map::raster::RasterStops;
 use rustgis_engine::map::raster::{Flats, GENERALIZE_MAX, Normalizer, RasterLegend, RasterStyle, ReliefTones, Rock, relief_ambient};
 use rustgis_engine::map::symbology::{
     ArrowHalf, ArrowHeads, ClassRef, ClassStyle, Dash, LegendEntry, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers,
@@ -2596,7 +2597,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
     if l.expanded
         && let Some(entries) = &raster_legend
     {
-        raster_legend_rows(ui, entries, 74.0, t);
+        raster_legend_rows(ui, entries, l.raster.as_ref().and_then(|r| r.style.renderer.stops()), 74.0, t);
     } else if l.expanded
         && let Some(heat) = heat
     {
@@ -3473,6 +3474,7 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "rgismpk",
                         "rgislyr",
                         "rgislayout",
+                        "rgissetup",
                     ]
                     .iter()
                     // SRTM height tiles and DTED.
@@ -4104,6 +4106,8 @@ impl GpForm {
         let external = rustgis_engine::analysis::is_external(spec);
         for p in spec.params {
             let v = match p.kind {
+                // Picking the active polygon for both Clip fields can reproduce the input.
+                ParamKind::PolygonLayer if spec.id == "clip" && p.name == "clip" => None,
                 ParamKind::Layer
                 | ParamKind::PolygonLayer
                 | ParamKind::PointLayer
@@ -4790,6 +4794,19 @@ fn tool_form_number(tool: &str, name: &str, text: &str) -> Value {
 fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
+    // Explain the same refusal as the runner in the interface language, before starting a job.
+    if let Some((tool, flag)) = rustgis_engine::cmd::gp::geolibre_output_folder(spec) {
+        let mut lines = vec![tl!("RustGIS can't keep output folders.").to_string()];
+        if tool == "raster_to_tiles" {
+            lines.push(crate::i18n::fmt("For a single tile archive, use {tool}.", &[("tool", tl_raw!("Raster to PMTiles"))]));
+        }
+        lines.push(crate::i18n::fmt(
+            "To save separate files, run `geolibre {tool}` with `--{flag}` in a terminal on your computer.",
+            &[("tool", tool), ("flag", flag)],
+        ));
+        app.gp.last = Some((false, lines));
+        return;
+    }
     let mut params = serde_json::Map::new();
     // The tools of a suite or a plugin read their inputs as text; a plugin's is handed
     // every parameter, so it gets only those it declares.
@@ -5364,7 +5381,9 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             Some(opts) => {
                 let choice = matches!(p.kind, ParamKind::Choice(_));
                 let shown = |v: &str| {
-                    if v.is_empty() {
+                    if v.is_empty() && spec.id == "clip" && p.name == "clip" {
+                        tl!("Choose a polygon layer").to_string()
+                    } else if v.is_empty() {
                         "—".to_string()
                     } else if choice {
                         tl!(v).to_string()
@@ -5474,7 +5493,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
         #[cfg(target_arch = "wasm32")]
         let idle = idle && app.gp.worker.is_none();
-        if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
+        let needs_clip_mask = spec.id == "clip" && app.gp.values.get("clip").is_none_or(|name| name.trim().is_empty());
+        if crate::widgets::primary_button(ui, tl!("Run"), idle && !needs_clip_mask, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -9251,8 +9271,8 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
     });
 }
 
-/// The By Expression section: the symbol's size, colors, outline width and (on points) angle per
-/// feature, each from an expression (`layer.symbolBy`). An expression applies when its box loses
+/// The By Expression section: the symbol's size, colors, outline width, (on points) angle and (on
+/// lines that have a gradient) the colors of its ends per feature, each from an expression (`layer.symbolBy`). An expression applies when its box loses
 /// focus; one that doesn't read shows why as it is typed, and stays in its box unapplied until
 /// it is fixed or Escape drops it.
 fn symbol_by_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
@@ -9267,7 +9287,17 @@ fn symbol_by_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::
             ("strokeWidth", tl!("Outline width"), &by.stroke_width),
             ("angle", tl!("Angle"), &by.angle),
         ]),
-        GeometryType::Polyline => rows.extend([("stroke", tl!("Color"), &by.stroke), ("strokeWidth", tl!("Width"), &by.stroke_width)]),
+        GeometryType::Polyline => {
+            rows.extend([("stroke", tl!("Color"), &by.stroke), ("strokeWidth", tl!("Width"), &by.stroke_width)]);
+            // Only a stroke drawn with a gradient takes them (one set and left without a gradient can be
+            // removed here).
+            if l.draws_stroke_gradients() || by.sets_gradient() {
+                rows.extend([
+                    ("gradientFrom", tl!("Gradient start"), &by.gradient_from),
+                    ("gradientTo", tl!("Gradient end"), &by.gradient_to),
+                ]);
+            }
+        }
         _ => rows.extend([
             ("fill", tl!("Fill"), &by.fill),
             ("stroke", tl!("Outline"), &by.stroke),
@@ -10004,9 +10034,18 @@ fn band_number(name: &str) -> Option<&str> {
     (!n.is_empty() && name == format!("Band {n}")).then_some(n)
 }
 
-/// Legend rows for a raster layer, indented by `indent`.
-fn raster_legend_rows(ui: &mut Ui, entries: &[RasterLegend], indent: f32, t: &Tokens) {
-    for e in entries.iter().take(40) {
+/// Says that a raster's colours come from its stops (#4002), not from the scheme picked above or
+/// the stretch below.
+fn stops_note(ui: &mut Ui, stops: Option<&RasterStops>, t: &Tokens) {
+    if stops.is_some() {
+        let said = tl!("Colors are set at fixed values, whatever the stretch. Another color scheme replaces them.");
+        ui.label(egui::RichText::new(said).size(11.5).color(t.text_dim));
+    }
+}
+
+/// Legend rows for a raster layer, indented by `indent`: at most 40, or all of a layer's `stops`.
+fn raster_legend_rows(ui: &mut Ui, entries: &[RasterLegend], stops: Option<&RasterStops>, indent: f32, t: &Tokens) {
+    for e in entries.iter().take(stops.map_or(40, |s| s.at().len())) {
         match e {
             RasterLegend::Ramp { ramp, invert, high, low } => {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -10320,12 +10359,13 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         });
     };
     match &style.renderer {
-        RasterRenderer::Stretch { band, ramp, invert } => {
+        RasterRenderer::Stretch { band, ramp, invert, stops } => {
             let code = style.renderer.code();
             band_combo(app, ui, "Band", *band, &|i| ("raster.symbology".into(), json!({"type": code, "band": i + 1})));
             ramp_picker(app, ui, ramp, t);
+            stops_note(ui, stops.as_ref(), t);
             let mut inv = *invert;
-            if ui.checkbox(&mut inv, tl!("Invert color scheme")).changed() {
+            if ui.add_enabled(stops.is_none(), egui::Checkbox::new(&mut inv, tl!("Invert color scheme"))).changed() {
                 let _ = app.run("raster.symbology", json!({"type": "stretch", "invert": inv, "ramp": ramp.name()}));
             }
         }
@@ -10430,6 +10470,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             z_adjust,
             tones,
             rock_hachures: _,
+            stops,
         } => {
             use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
@@ -10439,11 +10480,14 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             let tt = *terrain_type;
             let flats = *flats;
             let rp = ramp.as_ref().map(|r| r.name().to_string());
+            let stopped = stops.is_some();
             let relief = move |band: usize, az: f64, alt: f64, zf: f64, sh: f64| {
                 let mut p = json!({
                     "type": "shadedRelief", "band": band + 1, "azimuth": az, "altitude": alt, "zFactor": zf, "shadow": sh, "sky": sk, "fill": fl
                 });
                 match &rp {
+                    // A ramp or a grey relief would take over from the stops: left out, they stay.
+                    _ if stopped => {}
                     Some(r) => p["ramp"] = json!(r),
                     None => p["grey"] = json!(true),
                 }
@@ -10626,7 +10670,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             rock_on_slopes(app, ui, l.id, *rock);
             coloured_light(app, ui, l.id, (*sun_color, *shadow_color));
             relief_tones_row(app, ui, l.id, *tones);
-            let mut tint = ramp.is_some();
+            let mut tint = ramp.is_some() || stopped;
             if ui.checkbox(&mut tint, tl!("Tint by elevation")).changed() {
                 relief_edit(app, l.id, |p| {
                     if tint {
@@ -10642,6 +10686,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             if let Some(r) = ramp {
                 ramp_picker(app, ui, r, t);
             }
+            stops_note(ui, stops.as_ref(), t);
         }
     }
     if !matches!(style.renderer, RasterRenderer::Colormap { .. } | RasterRenderer::UniqueValues { .. } | RasterRenderer::Classify { .. }) {
@@ -10778,7 +10823,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             ui,
             |ui| {
                 ui.set_width(ui.available_width());
-                raster_legend_rows(ui, &rl.legend(), 2.0, t);
+                raster_legend_rows(ui, &rl.legend(), style.renderer.stops(), 2.0, t);
             },
         );
     }
@@ -10922,6 +10967,7 @@ fn raster_class_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, rl: &rustgis_
 fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
     use rustgis_engine::cmd::relief_presets::BUILT_IN;
     let saved: Vec<String> = app.session.relief_presets.keys().cloned().collect();
+    let stopped = app.session.map().layer(layer).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.style.renderer.stops().is_some());
     ui.horizontal_wrapped(|ui| {
         let input_label = ui.label(tl!("Preset"));
         egui::ComboBox::from_id_salt(("relief_preset", layer))
@@ -10960,7 +11006,11 @@ fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
             })
             .response
             .labelled_by(input_label.id)
-            .on_hover_text(tl!("Lights the relief with a preset's sun, Z factor, shadows, sky and other light settings; its colours stay"));
+            .on_hover_text(if app.session.relief_presets.values().any(|p| p.get("stops").is_some()) {
+                tl!("Lights the relief with a preset's sun, Z factor, shadows, sky and other light settings; its colors stay, unless the preset holds colors at fixed values")
+            } else {
+                tl!("Lights the relief with a preset's sun, Z factor, shadows, sky and other light settings; its colours stay")
+            });
     });
     ui.horizontal_wrapped(|ui| {
         // The name typed is kept here until it is saved.
@@ -10968,9 +11018,11 @@ fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
         let key = egui::Id::unique(("relief_preset_name", app.session.map().instance_id(), layer));
         let mut name = ui.data(|m| m.get_temp::<String>(key)).unwrap_or_default();
         ui.add(egui::TextEdit::singleline(&mut name).hint_text(tl!("Preset name")).desired_width(120.0));
-        let save = ui
-            .add_enabled(!name.trim().is_empty(), egui::Button::new(tl!("Save Preset")))
-            .on_hover_text(tl!("Saves this relief's light under the name, for any map"));
+        let save = ui.add_enabled(!name.trim().is_empty(), egui::Button::new(tl!("Save Preset"))).on_hover_text(if stopped {
+            tl!("Saves this relief's light and its colors at fixed values under the name, for any map")
+        } else {
+            tl!("Saves this relief's light under the name, for any map")
+        });
         if save.clicked() {
             // A refusal (a built-in name, one held by a preset this version can't use, the limit)
             // is said, and the name stays in the box to change.
@@ -11003,13 +11055,15 @@ fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
 /// and the ramp), with the shadows, sky and fill light; the sun colours are left out, so they stay. None for a layer that isn't a Shaded Relief now.
 fn relief_now(app: &RustGisApp, layer: u32) -> Option<Value> {
     let rl = app.session.map().layer(layer)?.raster.as_ref()?;
-    let RasterRenderer::ShadedRelief { band, ramp, azimuth, altitude, z_factor, shadow, sky, fill, .. } = &rl.style.renderer else {
+    let RasterRenderer::ShadedRelief { band, ramp, azimuth, altitude, z_factor, shadow, sky, fill, stops, .. } = &rl.style.renderer else {
         return None;
     };
     let mut p = json!({
         "type": "shadedRelief", "band": band + 1, "azimuth": azimuth, "altitude": altitude, "zFactor": z_factor, "shadow": shadow, "sky": sky, "fill": fill
     });
     match ramp {
+        // Left out, stops and the ramp under them stay (#4002).
+        _ if stops.is_some() => {}
         Some(r) => p["ramp"] = json!(r.name()),
         None => p["grey"] = json!(true),
     }
@@ -11804,6 +11858,51 @@ pub(crate) mod tests {
             let h = rivers_strokes_pane(json!([drawn]));
             assert!(h.query_by_label("Along the line").is_none(), "{drawn}");
         }
+    }
+
+    /// By Expression has a box for each end of a line's gradient while a stroke has one, or while an
+    /// expression left without a gradient can still be removed (#2524); each sets its own end.
+    #[test]
+    fn a_gradients_ends_have_expression_boxes() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let boxes = |strokes: serde_json::Value, by: serde_json::Value| {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.lineStrokes", json!({"layer": "Rivers", "strokes": strokes})).unwrap();
+            app.run("layer.symbolBy", by).unwrap();
+            app.session.active_layer = Some(layer(&app, "Rivers"));
+            app.ui.open_right(RightPane::Symbology);
+            // Tall enough for the whole pane, whose By Expression section is near its end.
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 2200.0)).with_max_steps(64).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(3);
+            h
+        };
+        let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            ["Gradient start", "Gradient end"].map(|label| h.query_by_role_and_label(Role::TextInput, label).is_some())
+        };
+        let none = json!({"layer": "Rivers"});
+        assert_eq!(shown(&boxes(json!([{"width": 3}]), none.clone())), [false, false]);
+        assert_eq!(shown(&boxes(json!([]), json!({"layer": "Rivers", "gradientTo": "'red'"}))), [true, true]);
+        let fades = json!([{"gradient": {"from": "#FF0000", "to": "#0000FF"}}]);
+        let mut h = boxes(fades, none);
+        assert_eq!(shown(&h), [true, true]);
+        for (label, text) in [("Gradient start", "'red'"), ("Gradient end", "'blue'")] {
+            h.get_by_role_and_label(Role::TextInput, label).focus();
+            h.run_steps(2);
+            h.event(egui::Event::Text(text.into()));
+            h.run_steps(2);
+            h.key_press(egui::Key::Tab);
+            h.run_steps(3);
+        }
+        let by = &h.state().session.map().layer_by_name("Rivers").unwrap().symbol_by;
+        assert_eq!((by.gradient_from.as_deref(), by.gradient_to.as_deref()), (Some("'red'"), Some("'blue'")));
     }
 
     /// Each end of a gradient has its own colour button, named for it, and a drag in its picker
@@ -12769,6 +12868,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn clip_requires_an_explicit_mask_in_the_tool_form() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.select", json!({"layer": "Countries"})).unwrap();
+        app.run("ui.gp.open", json!({"tool": "clip"})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 550.0)).build_ui_state(
+            move |ui, app| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let tokens = Tokens::get(ui.ctx());
+                geoprocessing(app, ui, &tokens);
+            },
+            app,
+        );
+        h.run();
+        assert_eq!(h.state().gp.values.get("input").map(String::as_str), Some("Countries"));
+        assert!(h.get_by_role_and_label(Role::Button, "Run").accesskit_node().is_disabled());
+        h.get_by_role_and_label(Role::ComboBox, "Clip Features").click();
+        h.run();
+        h.get_by_label("Lakes").click();
+        h.run();
+        assert_eq!(h.state().gp.values.get("clip").map(String::as_str), Some("Lakes"));
+        assert!(!h.get_by_role_and_label(Role::Button, "Run").accesskit_node().is_disabled());
+
+        h.state_mut().run("ui.gp.open", json!({"tool": "clip", "values": {"clip": "Countries"}})).unwrap();
+        h.run();
+        assert_eq!(h.state().gp.values.get("clip").map(String::as_str), Some("Countries"));
+        assert!(!h.get_by_role_and_label(Role::Button, "Run").accesskit_node().is_disabled());
+    }
+
+    #[test]
     fn trace_network_starts_without_barriers() {
         let mut app = RustGisApp::with_sample();
         app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
@@ -12947,6 +13083,43 @@ pub(crate) mod tests {
             assert_eq!(h.state().gp.values.get(name).map(String::as_str), Some(path));
         }
         plugins::unload("pick-paths");
+    }
+
+    /// A folder can't come back as a layer. Only XYZ tiles have the single-archive alternative (#6347).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_form_refuses_a_geolibre_output_folder_before_starting_a_job() {
+        use rustgis_engine::cmd::gp;
+        // The tool list is global. Give this process its own manifests, without installing a runner.
+        if crate::isolate_account_test("panes::tests::the_form_refuses_a_geolibre_output_folder_before_starting_a_job") {
+            return;
+        }
+        let mut app = RustGisApp::with_sample();
+        if gp::geolibre_status()["supported"] == false {
+            return; // The UI crate can also be built without GeoLibre.
+        }
+        let tools = json!([
+            {"id": "raster_to_tiles", "params": [{"name": "output_dir", "io_role": "output", "required": true}]},
+            {"id": "lidar_tile", "params": [{"name": "output_directory", "io_role": "output", "required": false}]}
+        ]);
+        gp::external_load_manifests(&tools.to_string()).unwrap();
+        let ctx = egui::Context::default();
+        #[cfg(target_os = "linux")]
+        crate::i18n::pseudo::set(true);
+        for (tool, flag, tiles) in [("raster_to_tiles", "output_dir", true), ("lidar_tile", "output_directory", false)] {
+            let spec = rustgis_engine::analysis::tool(&format!("geolibre:{tool}")).unwrap();
+            launch_tool_form(&mut app, spec, &ctx);
+            assert!(app.gp.tool_run.is_none() && app.gp.web_run.is_none(), "{tool} started a job");
+            let (ok, lines) = app.gp.last.take().unwrap();
+            assert!(!ok);
+            assert_eq!(lines[0], tl!("RustGIS can't keep output folders."));
+            assert_eq!(lines.len(), if tiles { 3 } else { 2 });
+            if tiles {
+                assert!(lines[1].contains(tl_raw!("Raster to PMTiles")), "{lines:?}");
+            }
+            let hint = lines.last().unwrap();
+            assert!(hint.contains(&format!("geolibre {tool}")) && hint.contains(&format!("--{flag}")), "{lines:?}");
+        }
     }
 
     /// Run starts a built-in tool on a thread of its own: the pane shows it running, with Cancel,
@@ -17361,9 +17534,8 @@ pub(crate) mod tests {
         assert!(h.query_by_role_and_label(Role::SpinButton, "Flat-area size").is_none(), "off again, no size");
     }
 
-    /// A Shaded Relief layer on a small elevation model, the Symbology pane's relief rows drawn
-    /// alone in a window of 420 points (#3999).
-    fn relief_sliders_harness(edit: impl FnOnce(&mut RustGisApp, u32)) -> (egui_kittest::Harness<'static, RustGisApp>, u32) {
+    /// A Shaded Relief layer on a small elevation model, changed by `edit`.
+    fn relief_app(edit: impl FnOnce(&mut RustGisApp, u32)) -> (RustGisApp, u32) {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let mut app = RustGisApp::with_sample();
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
@@ -17372,6 +17544,12 @@ pub(crate) mod tests {
         app.session.active_layer = Some(id);
         app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief"})).unwrap();
         edit(&mut app, id);
+        (app, id)
+    }
+
+    /// [`relief_app`], the Symbology pane's relief rows drawn alone in a window of 420 points (#3999).
+    fn relief_sliders_harness(edit: impl FnOnce(&mut RustGisApp, u32)) -> (egui_kittest::Harness<'static, RustGisApp>, u32) {
+        let (app, id) = relief_app(edit);
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 900.0)).build_ui_state(
             move |ui, app: &mut RustGisApp| {
@@ -17450,6 +17628,56 @@ pub(crate) mod tests {
         h.run_steps(3);
         assert_eq!(ambient(&h), 0.25, "one Undo takes the click back");
         assert_eq!(h.state().session.undo_depth(), undo_before, "a click is one step");
+    }
+
+    /// In the app's own frame, the pane keeps the stops (#4002) of a relief, on a ramp or grey under them, as its light is
+    /// changed by a slider or a check box, and says the colours are the stops'; Tint by elevation,
+    /// ticked for them, takes them off.
+    #[test]
+    fn relief_controls_keep_the_stops_until_the_tint_is_unticked() {
+        use egui::accesskit::Role;
+        use egui::{Event, Modifiers, PointerButton};
+        use egui_kittest::kittest::Queryable;
+        for under in [json!({"ramp": "Viridis"}), json!({"grey": true})] {
+            let (mut app, id) = relief_app(|app, id| {
+                let mut p = under.clone();
+                p["layer"] = json!(id);
+                p["type"] = json!("shadedRelief");
+                app.run("raster.symbology", p).unwrap();
+                let stops = json!([[0, "#000000"], [3, "#FFFFFF"]]);
+                app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "stops": stops})).unwrap();
+            });
+            app.ui.open_right(RightPane::Symbology);
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1600.0)).with_max_steps(64).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(6);
+            let stops = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+                let rl = h.state().session.map().layer(id).and_then(|l| l.raster.as_ref()).unwrap();
+                rl.style.renderer.stops().map(|s| s.at().len())
+            };
+            h.get_by_label_contains("Colors are set at fixed values");
+            let at = h.get_by_role_and_label(Role::Slider, "Azimuth").rect().center();
+            h.event(Event::PointerMoved(at));
+            h.step();
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.get_by_role_and_label(Role::CheckBox, "Balanced light").click();
+            h.run_steps(3);
+            let (_, _, azimuth, _, balanced) = relief_of(&h, id);
+            assert!(azimuth < 300.0 && balanced, "both were sent: {azimuth}, {balanced}");
+            assert_eq!(stops(&h), Some(2), "{under}");
+            h.get_by_role_and_label(Role::CheckBox, "Tint by elevation").click();
+            h.run_steps(3);
+            assert_eq!(stops(&h), None, "{under}");
+        }
     }
 
     /// A slider let go in the frame its pointer last moved takes the place it is let go at, not the

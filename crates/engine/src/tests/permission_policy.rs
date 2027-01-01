@@ -5038,6 +5038,7 @@ fn scoped_background_read_declarations_have_the_reviewed_ids() {
             "layer.styleRoads",
             "map.reloadTiles",
             "map.repairTiles",
+            "map.suggestScaleRanges",
             "raster.gcpFit",
             "raster.georeference",
             "raster.imageGrid",

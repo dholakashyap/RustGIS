@@ -660,6 +660,31 @@ pub(crate) fn listed_text(v: Vec<notice_text::NoticeText>) -> notice_text::Notic
     if more > 0 { NoticeText::format("{list}; and {more} more", [("list", shown), ("more", more.to_string().into())]) } else { shown }
 }
 
+/// One layer's heights converted by a less accurate model, for a notice.
+fn heights_said(label: &str) -> notice_text::NoticeText {
+    use notice_text::NoticeText;
+    // Redacted before it is cut, which could leave part of a login that isn't recognised.
+    let clipped = |text: &str| NoticeText::from(clip(Session::redacted(text).as_str(), 80));
+    let Some(said) = rustgis_data::raster::crs::HeightsSaid::read(label) else { return clipped(label) };
+    let system = |name: &str| {
+        if name == rustgis_data::crs_block::CrsBlock::ellipsoidal().label() {
+            NoticeText::term("heights above the ellipsoid")
+        } else {
+            clipped(name)
+        }
+    };
+    NoticeText::format(
+        "{count} of {total} in {layer}, {from} to {to}",
+        [
+            ("count", said.approximated.to_string().into()),
+            ("total", said.heights.to_string().into()),
+            ("layer", clipped(&said.layer)),
+            ("from", system(&said.from)),
+            ("to", system(&said.to)),
+        ],
+    )
+}
+
 /// Layer names for a notice: the first [`NAMES_SAID`], each clipped, and how many more.
 pub(crate) fn names_said(names: &[String]) -> String {
     let shown: Vec<String> = names.iter().take(NAMES_SAID).map(|n| clip(n, 80)).collect();
@@ -678,7 +703,7 @@ pub(crate) fn in_place_overview(d: &rustgis_data::raster::Raster, tools_read_fil
     let (w, h) = (d.width, d.height);
     Some(if tools_read_file {
         format!(
-            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent) and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, the Profile pane, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
+            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent), Export Raster and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, the Profile pane, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
         )
     } else {
         format!(
@@ -1046,13 +1071,24 @@ fn run_target(params: &Value) -> Option<String> {
     format_run_target(name)
 }
 
-/// An undo or redo step: the project before it, the layout open then, its label, who made it,
-/// which state of the project it is ([`Session::dirty`]), and the identities of its feature
-/// allocations for memory accounting. File origins accompany changes made by the command only:
-/// undoing an ordinary edit must not undo a subsequent Save As.
+/// The layout and other open items remembered with an undo/redo step.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+struct OpenViews {
+    layout: Option<usize>,
+    report: Option<usize>,
+    presentation: Option<usize>,
+    notebook: Option<usize>,
+}
+
+/// An undo or redo step: the project before it, the views open then, its label, who made it,
+/// which state of the project it is ([`Session::dirty`]), the identities of its feature
+/// allocations for memory accounting, and its pending S3 connection choices. File origins
+/// accompany changes made by the command only: undoing an ordinary edit must not undo a
+/// subsequent Save As.
 type Step = (
     Project,
-    Option<usize>,
+    OpenViews,
     &'static str,
     Option<String>,
     u64,
@@ -1060,6 +1096,7 @@ type Step = (
     (policy::Trust, policy::Trust, policy::Trust),
     construction::Cache,
     undo_memory::SnapshotMemory,
+    Vec<s3_connections::PendingS3>,
 );
 
 /// Work handed to the engine by a front end, pending or ready for its command. All of it
@@ -1150,6 +1187,7 @@ struct PutAside {
     layer_selection_of: Option<u32>,
     table_layer: Option<u32>,
     table_standalone: Option<u32>,
+    s3_pending: Vec<s3_connections::PendingS3>,
     tool: Tool,
     measurements: Vec<serde_json::Value>,
     topology_errors: Vec<TopologyIssue>,
@@ -1296,6 +1334,9 @@ pub struct Session {
     pub new_map_basemap: Option<rustgis_map::Basemap>,
     /// The paper colour new maps get when `new_map_basemap` is the blank one; none is the theme's.
     pub new_map_paper: Option<rustgis_map::Rgba>,
+    /// The projection and longitude/latitude extent New Map and New Project give a map, when a setup
+    /// file names them; a project's coordinate system comes before both.
+    pub new_map_view: (Option<rustgis_map::Projection>, Option<rustgis_geom::Extent>),
     pub path: Option<PathBuf>,
     /// What was run in this session (#797), whatever project was open: kept in memory only, so
     /// a saved or shared project carries none of it.
@@ -1467,10 +1508,10 @@ pub struct Session {
     /// The definitions of the systems whose datum grid note this session has said
     /// ([`Session::say_grid_notes`]).
     crs_notes_said: Vec<String>,
-    /// The pairs of systems whose direct operation's grid note this session has said, so their
-    /// grids are asked for again when downloads are turned on ([`Session::want_grids_in_use`]),
-    /// as the systems in use are.
-    grid_pairs: Vec<(rustgis_data::raster::Crs, rustgis_data::raster::Crs)>,
+    /// The direct operations between two systems and the conversions of heights whose grid note this
+    /// session has said, by the key each is noted under, so their grids are asked for again when
+    /// downloads are turned on ([`Session::want_grids_in_use`]), as the systems in use are.
+    grid_needs: Vec<String>,
     /// The coordinate systems a background export or a layout page used on its worker thread, as
     /// (definition, label), for [`Session::say_grid_notes`].
     pub crs_used_elsewhere: Vec<(String, String)>,
@@ -1653,6 +1694,9 @@ pub struct Session {
     /// the command fails ([`PutAside`]); and how deep commands run within commands now.
     put_aside: Option<Box<PutAside>>,
     pub(crate) depth: u32,
+    /// What the labels moved along lines are kept by ([`Session::keep_slid_labels`]), while a command that
+    /// mutates runs.
+    pub(crate) slid_layers: std::sync::Arc<[cmd::labels::SlidLayer]>,
     /// The maps there when the outermost mutating transaction started, or when it replaced the
     /// project: only one of them follows the first layer's coordinate system, not one a step inside
     /// the transaction made ([`cmd::project::first_layer_watch`]).
@@ -1883,6 +1927,9 @@ pub struct Session {
     /// Original grids read by a script worker and consumed at landing without file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) grids_ahead: Option<image_grid::Ahead>,
+    /// Geocoder answers a script worker fetched, taken as the live script reaches their lines.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) geocodes_ahead: Option<cmd::geocode::Ahead>,
     /// The zones' spectral means a script read on that copy, which its run here takes
     /// ([`cmd::imagery::ZonesAhead`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2441,6 +2488,7 @@ impl Session {
             project,
             new_map_basemap: None,
             new_map_paper: None,
+            new_map_view: (None, None),
             basemap_choices: 0,
             path: None,
             log: project_log::SessionLog::default(),
@@ -2505,7 +2553,7 @@ impl Session {
             losses_given: Vec::new(),
             beyond_said: None,
             crs_notes_said: Vec::new(),
-            grid_pairs: Vec::new(),
+            grid_needs: Vec::new(),
             crs_used_elsewhere: Vec::new(),
             element_checks: Default::default(),
             crs_converted_elsewhere: Vec::new(),
@@ -2584,6 +2632,7 @@ impl Session {
             merged: None,
             put_aside: None,
             depth: 0,
+            slid_layers: Default::default(),
             first_layer_maps: None,
             diagnostic_source: None,
             run: None,
@@ -2686,6 +2735,8 @@ impl Session {
             files_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             grids_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            geocodes_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3121,6 +3172,15 @@ impl Session {
     /// panic restores it. A command run by itself (not as a part of another) that changes the
     /// project, or reaches a file or a service, goes into the session's log (#797).
     pub fn run(&mut self, id: &str, params: &Value) -> CmdResult {
+        // Before the policy plan or the journal makes a copy of inline document text.
+        if id == crate::cmd::arcgis_pro::ID
+            && let Err(error) = crate::cmd::arcgis_pro::check_size(params)
+        {
+            if self.depth == 0 {
+                self.merge = None;
+            }
+            return Err(error);
+        }
         self.command_epilogue(id, params, |s| {
             let native_maintenance = s.depth == 0 && s.policy_ingress_idle();
             // Before every command, a script's or task's too: one before it in the same script may
@@ -4060,6 +4120,7 @@ impl Session {
         };
         let restores = self.restores;
         let archive_restores = self.archive_restores;
+        let opened = self.opened;
         let run_checked = |s: &mut Session| {
             let res = run(s);
             if res.is_ok() && spec.mutates {
@@ -4076,6 +4137,11 @@ impl Session {
         let unchanged = std::mem::replace(&mut self.request_only, outer);
         let moved = before.is_some_and(|before| self.restored() != before);
         let kept = !spec.atomic || matches!(res, Ok(Ok(_)));
+        // One that failed too, for what it wrote: the next step may look at the labels, or go on from them. And one
+        // that opened a project, whose labels are then the ones to keep.
+        if kept && (spec.mutates || self.opened != opened) {
+            self.keep_slid_labels();
+        }
         let edited = moved || (spec.mutates && kept && !unchanged);
         self.shared_steps.requested |= unchanged;
         self.shared_steps.edited |= edited;
@@ -4117,6 +4183,11 @@ impl Session {
         record_undo: bool,
         f: impl FnOnce(&mut Session) -> CmdResult,
     ) -> CmdResult {
+        if mutates && self.restorable == 0 {
+            self.remember_slid_labels();
+        }
+        // They roll back with the project.
+        let slid_layers = mutates.then(|| self.slid_layers.clone());
         let snapshot = mutates.then(|| self.project.clone());
         let layers_at_start = self.layers_at_start.len();
         self.layers_at_start.extend(snapshot.iter().flat_map(checkpoints::Started::of));
@@ -4130,7 +4201,8 @@ impl Session {
         // The merge key asked for applies to this command only, whatever it does; and to a
         // command run by itself, not to those it runs.
         let merge = if self.depth == 0 { self.merge.take() } else { None };
-        let open_layout = self.active_layout;
+        let open_views = self.open_views();
+        let open_s3 = mutates.then(|| self.s3_pending.clone());
         // The project's generation rolls back with it: a project opened part way (a task's step)
         // and then undone is the one before, still open.
         let opened = self.opened;
@@ -4176,6 +4248,7 @@ impl Session {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let res = f(self);
             if res.is_ok() && mutates {
+                self.keep_slid_labels();
                 self.settle_frame_themes();
             }
             res
@@ -4254,7 +4327,7 @@ impl Session {
                     self.undo_height += 1;
                     self.undo.push((
                         snap,
-                        open_layout,
+                        open_views,
                         label,
                         self.actor.clone(),
                         state,
@@ -4262,6 +4335,7 @@ impl Session {
                         trust.clone(),
                         construction_snapshot,
                         allocations,
+                        open_s3.unwrap_or_default(),
                     ));
                 } else if files.is_some()
                     && let Some(step) = self.undo.last_mut()
@@ -4290,6 +4364,7 @@ impl Session {
                 // The project as it was before the command, so the layout open then, whatever
                 // the command opened on the way (a task's steps).
                 let committed = std::mem::replace(&mut self.project, snap);
+                self.slid_layers = slid_layers.unwrap_or_default();
                 self.keep_read_notes(&committed);
                 let sync_changed = self.keep_synced(&committed);
                 // Not into another project's: one opened during the command keeps its own items.
@@ -4298,12 +4373,20 @@ impl Session {
                     self.project.keep_layer_ids(&committed);
                 }
                 (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = trust;
-                self.active_layout = open_layout;
+                self.active_layout = open_views.layout;
+                (self.active_report, self.active_presentation, self.active_notebook) =
+                    (open_views.report, open_views.presentation, open_views.notebook);
                 self.active_layer = open_layer;
                 // Replaced during the command: what it held beside itself (its undo history, its
                 // trust, its unsaved state) comes back with it.
                 if self.opened != opened {
                     opened_files = self.give_back(opened);
+                }
+                // Restore the choices from command start, after give_back (which holds
+                // replacement-time state) and when the command failed without replacing.
+                if let Some(open_s3) = open_s3 {
+                    self.s3_pending = open_s3;
+                    s3_connections::refresh_pending_candidates(self);
                 }
                 if let Some(files) = files {
                     self.file_identity = files.identity;
@@ -4386,6 +4469,9 @@ impl Session {
             _ => {}
         }
         self.request_only = outer_request_only;
+        if mutates && self.restorable == 0 {
+            self.slid_layers = Default::default();
+        }
         if self.depth == 0 {
             self.attempt.rolled_back = res.is_err() && mutates;
         }
@@ -4508,6 +4594,7 @@ impl Session {
             layer_selection_of: self.layer_selection_of.take(),
             table_layer: self.table_layer,
             table_standalone: self.table_standalone,
+            s3_pending: take(&mut self.s3_pending),
             tool: self.tool,
             measurements: take(&mut self.measurements),
             topology_errors: take(&mut self.topology_errors),
@@ -4565,6 +4652,7 @@ impl Session {
             layer_selection_of,
             table_layer,
             table_standalone,
+            s3_pending,
             tool,
             measurements,
             topology_errors,
@@ -4601,6 +4689,7 @@ impl Session {
         (self.project_starts, self.history_from_file) = (project_starts, history_from_file);
         (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = (trusted_tasks, trusted_models, trusted_notebooks);
         (self.active_layer, self.table_layer, self.table_standalone, self.tool) = (active_layer, table_layer, table_standalone, tool);
+        self.s3_pending = s3_pending;
         (self.layer_selection, self.layer_selection_of) = (layer_selection, layer_selection_of);
         (self.measurements, self.topology_errors, self.edit_counts) = (measurements, topology_errors, edit_counts);
         (self.path, self.model_run, self.style_view) = (path, model_run, style_view);
@@ -5245,7 +5334,25 @@ impl Session {
         // Those a command's data went through that a missing grid placed then
         // ([`Self::note_grid_conversions`]): said without asking again.
         let approximated = std::mem::take(&mut self.grid_approximated);
-        let again = std::mem::take(&mut self.grid_again).len();
+        let (heights_again, again): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut self.grid_again).into_iter().partition(|key| rustgis_data::raster::crs::is_of_heights(key));
+        let again = again.len();
+        // Heights said before, as heights and not places, in the one notice of the loss.
+        let with_heights = |notice: Option<notice_text::NoticeText>| {
+            use notice_text::NoticeText;
+            let key = match heights_again.len() {
+                0 => return notice,
+                1 => "{count} conversion of heights used a less accurate geoid model or transformation, for want of a grid, as said before",
+                _ => {
+                    "{count} conversions of heights used a less accurate geoid model or transformation, for want of a grid, as said before"
+                }
+            };
+            let heights = NoticeText::format(key, [("count", heights_again.len().to_string().into())]);
+            Some(match notice {
+                Some(notice) => NoticeText::format("{notice}. {heights}", [("notice", notice), ("heights", heights)]),
+                None => heights,
+            })
+        };
         // Each form a key of its own, to be translated whole.
         let (also, short) = if again == 1 {
             (
@@ -5298,18 +5405,23 @@ impl Session {
         // Without a limit: each system is said once, and their number is bounded by the tables
         // and the custom systems a run keeps.
         if !found.is_empty() {
-            let labels: Vec<String> = found.iter().map(|(_, label)| label.clone()).collect();
+            let labelled = |heights: bool| -> Vec<String> {
+                let of = found.iter().filter(|(d, _)| rustgis_data::raster::crs::is_of_heights(d) == heights);
+                of.map(|(_, label)| label.clone()).collect()
+            };
+            let (labels, heights) = (labelled(false), labelled(true));
             // What gets the grids: the downloads started for them, when the user has them on,
             // else where to turn them on, where this front end has the setting.
             // The systems behind them, by definition, for downloading the grids a note says are missing.
             let behind = self.systems_in_use();
             // And the direct operations between two systems a command converted between (an
-            // export from a layer's system to another), whose grids are their own.
-            let pairs: Vec<(&str, (rustgis_data::raster::Crs, rustgis_data::raster::Crs))> =
-                found.iter().filter_map(|(d, _)| Some((d.as_str(), rustgis_data::raster::crs::pair_systems(d)?))).collect();
-            for (_, pair) in &pairs {
-                if !self.grid_pairs.contains(pair) {
-                    self.grid_pairs.push(*pair);
+            // export from a layer's system to another) and conversions of heights, whose grids are
+            // their own.
+            let pairs: Vec<(&str, rustgis_data::raster::crs::GridsOf)> =
+                found.iter().filter_map(|(d, _)| Some((d.as_str(), rustgis_data::raster::crs::noted_under(d)?))).collect();
+            for (key, _) in &pairs {
+                if !self.grid_needs.iter().any(|k| k == key) {
+                    self.grid_needs.push(key.to_string());
                 }
             }
             let mut coming: Vec<String> = Vec::new();
@@ -5317,7 +5429,7 @@ impl Session {
                 .iter()
                 .filter(|(def, _)| found.iter().any(|(d, _)| d == def))
                 .flat_map(|(_, crs)| crate::grids::want(*crs))
-                .chain(pairs.iter().flat_map(|(_, (a, b))| crate::grids::want_between(*a, *b)));
+                .chain(pairs.iter().flat_map(|(_, of)| crate::grids::want_of(of)));
             for name in wanted {
                 if !coming.contains(&name) {
                     coming.push(name);
@@ -5344,7 +5456,7 @@ impl Session {
             } else if behind
                 .iter()
                 .any(|(d, crs)| found.iter().any(|(f, _)| f == d) && !rustgis_data::raster::crs::missing_grids(*crs).is_empty())
-                || pairs.iter().any(|(_, (a, b))| !rustgis_data::raster::crs::missing_grids_between(*a, *b).is_empty())
+                || pairs.iter().any(|(_, of)| !of.missing().is_empty())
             {
                 ". Settings › Datum Grids › Download Datum Grids gets them from PROJ's grid server".to_string()
             } else {
@@ -5353,18 +5465,39 @@ impl Session {
                 String::new()
             };
             // A few named, each cut, and the rest counted: the notice stays short however many.
+            let places = (!labels.is_empty()).then(|| notice_text::NoticeText::from(grid_notes_text(labels.len(), &names_said(&labels))));
+            let heights = (!heights.is_empty()).then(|| {
+                notice_text::NoticeText::format(
+                    "Heights converted ({names}): the most accurate geoid model or transformation needs a grid RustGIS doesn't have yet, so the next one was used, and they are less accurate",
+                    [("names", notice_text::NoticeText::list_capped(heights.iter().map(|label| heights_said(label)).collect()))],
+                )
+            });
+            let said = match (places, heights) {
+                (Some(places), Some(heights)) => {
+                    notice_text::NoticeText::format("{places}. {heights}", [("places", places), ("heights", heights)])
+                }
+                (places, heights) => places.or(heights).unwrap_or_else(|| String::new().into()),
+            };
             // Those said before that the command went through again are counted in it: one
             // notice of the loss per command.
-            let full: notice_text::NoticeText = format!("{}{tail}", grid_notes_text(labels.len(), &names_said(&labels))).into();
+            let full = if tail.is_empty() {
+                said
+            } else {
+                notice_text::NoticeText::format("{notice}{tail}", [("notice", said), ("tail", tail.into())])
+            };
             let text = match again {
                 0 => full,
                 _ => notice_text::NoticeText::format(also, [("notice", full), ("count", again.to_string().into())]),
             };
-            self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
+            if let Some(text) = with_heights(Some(text)) {
+                self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
+            }
             self.crs_notes_said.extend(found.into_iter().map(|(def, _)| def));
-        } else if again > 0 {
-            let text = notice_text::NoticeText::format(short, [("count", again.to_string().into())]);
-            self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
+        } else {
+            let places = (again > 0).then(|| notice_text::NoticeText::format(short, [("count", again.to_string().into())]));
+            if let Some(text) = with_heights(places) {
+                self.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, text);
+            }
         }
         let (failed, shown) = rustgis_data::raster::crs::rebuild_failures_since(&mut self.rebuild_failures_seen);
         if failed > 0 {
@@ -5447,14 +5580,15 @@ impl Session {
     }
 
     /// Starts downloading the datum grids the systems in use need, and those of the conversions
-    /// between two systems a grid note named, when downloads are on (the
+    /// between two systems and of heights a grid note named, when downloads are on (the
     /// setting turned on, a grid that arrived and brings up the next), and says which: the names of
     /// those on their way.
     pub fn want_grids_in_use(&mut self) -> Vec<String> {
         let mut coming: Vec<String> = Vec::new();
         let systems = self.systems_in_use().into_iter().flat_map(|(_, crs)| crate::grids::want(crs));
-        // And those of the conversions between two systems a note named.
-        let pairs = self.grid_pairs.iter().flat_map(|(a, b)| crate::grids::want_between(*a, *b));
+        // And those of the conversions between two systems, and of heights, a note named.
+        let pairs =
+            self.grid_needs.iter().filter_map(|key| rustgis_data::raster::crs::noted_under(key)).flat_map(|of| crate::grids::want_of(&of));
         for name in systems.chain(pairs).collect::<Vec<_>>() {
             if !coming.contains(&name) {
                 coming.push(name);
@@ -6182,9 +6316,12 @@ impl Session {
     }
 
     /// Forgets undo/redo and extent history and marks the project clean (after new/open, or a
-    /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
+    /// front end setting up how the project starts): what [`PutAside`] holds, dropped, except the
+    /// pending S3 choices and in-flight opens that stay with the current project.
     pub fn clear_history(&mut self) {
         let mut replaced = self.take_project_state();
+        // Clearing history leaves the current project waiting for its S3 choices.
+        self.s3_pending = std::mem::take(&mut replaced.s3_pending);
         // So are the DEMs its open left to be read after it showed (#4383).
         self.terrain_blocks_opening = std::mem::take(&mut replaced.terrain_blocks_opening);
         // The layers still opening are the project's own, which stays. The opens said without
@@ -6286,20 +6423,32 @@ impl Session {
         Ok(Value::Null)
     }
 
+    fn open_views(&self) -> OpenViews {
+        OpenViews {
+            layout: self.active_layout,
+            report: self.active_report,
+            presentation: self.active_presentation,
+            notebook: self.active_notebook,
+        }
+    }
+
     /// Puts `p` in the project's place, for Undo, Redo or a restored checkpoint, keeping what a
-    /// swap doesn't take back. Returns the project swapped out, the layout open in it, its trust
-    /// and its constructions.
+    /// swap doesn't take back. Returns the project swapped out, the views open in it, its trust,
+    /// its constructions, and its pending S3 choices.
     fn swap_project(
         &mut self,
         p: Project,
-        saved: Option<usize>,
+        saved: OpenViews,
         trust: (policy::Trust, policy::Trust, policy::Trust),
         constructions: construction::Cache,
+        s3_pending: Vec<s3_connections::PendingS3>,
         mut files: Option<&mut ProjectFiles>,
-    ) -> (Project, Option<usize>, (policy::Trust, policy::Trust, policy::Trust), construction::Cache) {
-        let (open, was) = (self.open_layout_name(), self.active_layout);
+    ) -> (Project, OpenViews, (policy::Trust, policy::Trust, policy::Trust), construction::Cache, Vec<s3_connections::PendingS3>) {
+        let (open, was) = (self.open_layout_name(), self.open_views());
         let cur = std::mem::replace(&mut self.project, p);
         let old_constructions = std::mem::replace(&mut self.constructions, constructions);
+        let old_s3 = std::mem::replace(&mut self.s3_pending, s3_pending);
+        s3_connections::refresh_pending_candidates(self);
         let old_trust = (
             std::mem::replace(&mut self.trusted_tasks, trust.0),
             std::mem::replace(&mut self.trusted_models, trust.1),
@@ -6310,25 +6459,34 @@ impl Session {
             std::mem::swap(&mut self.path, &mut files.path);
             std::mem::swap(&mut self.opened_package, &mut files.opened_package);
         }
+        let replaced_project = files.as_ref().is_some_and(|f| f.identity != self.file_identity);
         self.project.keep_table_ids(&cur);
         self.project.keep_layer_ids(&cur);
         self.project.keep_field_ids(&cur);
         self.keep_field_floors();
-        self.reopen_layout(open, saved);
+        self.reopen_layout(open, saved.layout);
+        if replaced_project {
+            self.active_report = saved.report.filter(|i| *i < self.project.reports.len());
+            self.active_presentation = saved.presentation.filter(|i| *i < self.project.presentations.len());
+            self.active_notebook = saved.notebook.filter(|i| *i < self.project.notebooks.len());
+        }
         self.keep_time_position(&cur);
         self.keep_tile_pick(&cur);
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
         // Only within one project: a step that opened another (a task's) swaps whole projects.
-        if files.as_ref().is_some_and(|f| f.identity != self.file_identity) {
+        if replaced_project {
             self.undo_memory.checkpoints.clear();
             self.undo_memory.dropped_checkpoints.clear();
         }
-        if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
+        if !replaced_project && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
-        (cur, was, old_trust, old_constructions)
+        if self.restorable > 0 {
+            self.remember_slid_labels();
+        }
+        (cur, was, old_trust, old_constructions, old_s3)
     }
 
     /// Whether the current call comes from the Assistant, an agent, a plugin, or an attributed
@@ -6351,9 +6509,12 @@ impl Session {
         // A step moved inside a command that fails is somewhere else in the history after it.
         self.attempt.disturbed = true;
         self.merged = None;
-        let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.undo.pop() else { return false };
+        let Some((p, saved, label, actor, state, mut files, trust, constructions, _, s3_pending)) = self.undo.pop() else {
+            return false;
+        };
         self.undo_height = self.undo_height.saturating_sub(1);
-        let (mut cur, was, old_trust, old_constructions) = self.swap_project(p, saved, trust, constructions, files.as_mut());
+        let (mut cur, was, old_trust, old_constructions, old_s3) =
+            self.swap_project(p, saved, trust, constructions, s3_pending, files.as_mut());
         if !self.is_agent_caller() {
             self.user_steps = self.user_steps.wrapping_add(1);
         }
@@ -6369,6 +6530,7 @@ impl Session {
             old_trust,
             old_constructions,
             allocations,
+            old_s3,
         ));
         self.touch_geometry_except(&kept);
         true
@@ -6379,8 +6541,11 @@ impl Session {
         // A step moved inside a command that fails is somewhere else in the history after it.
         self.attempt.disturbed = true;
         self.merged = None;
-        let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.redo.pop() else { return false };
-        let (mut cur, was, old_trust, old_constructions) = self.swap_project(p, saved, trust, constructions, files.as_mut());
+        let Some((p, saved, label, actor, state, mut files, trust, constructions, _, s3_pending)) = self.redo.pop() else {
+            return false;
+        };
+        let (mut cur, was, old_trust, old_constructions, old_s3) =
+            self.swap_project(p, saved, trust, constructions, s3_pending, files.as_mut());
         if !self.is_agent_caller() {
             self.user_steps = self.user_steps.wrapping_add(1);
         }
@@ -6397,6 +6562,7 @@ impl Session {
             old_trust,
             old_constructions,
             allocations,
+            old_s3,
         ));
         self.touch_geometry_except(&kept);
         true
@@ -6906,6 +7072,12 @@ impl Session {
                     .map(|r| rustgis_map::Ramp::Custom(Box::new(r.clone())))
             })
             .ok_or_else(|| format!("unknown colour scheme '{name}'"))
+    }
+
+    /// Puts `state` in place of which extensions are on, giving what was: for the front end to read
+    /// something as if they were others, then put it back.
+    pub fn replace_extensions(&mut self, state: extensions::State) -> extensions::State {
+        std::mem::replace(&mut self.extensions, state)
     }
 
     /// Which extensions are on (#1752).

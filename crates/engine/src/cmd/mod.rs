@@ -1,6 +1,7 @@
 //! Every command, grouped by ribbon tab.
 
 pub mod arcgis;
+pub(crate) mod arcgis_pro;
 pub(crate) mod block_model;
 pub mod catalogs;
 pub mod clipboard;
@@ -68,6 +69,7 @@ pub mod repair;
 pub mod report;
 pub mod roads;
 pub mod s3;
+mod scale_ranges;
 pub mod search;
 pub mod select;
 pub mod service;
@@ -114,6 +116,7 @@ pub fn all() -> Vec<CommandSpec> {
     let mut v = Vec::new();
     v.extend(project::commands());
     v.extend(qgis::commands());
+    v.push(arcgis_pro::command());
     v.extend(geolibre::commands());
     v.extend(navigate::commands());
     v.extend(themes::commands());
@@ -155,6 +158,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(imagery::commands());
     v.extend(deeplearning::commands());
     v.extend(view::commands());
+    v.extend(scale_ranges::commands());
     v.extend(workspace::commands());
     v.extend(gp::commands());
     v.extend(history::commands());
