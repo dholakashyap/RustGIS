@@ -3411,7 +3411,9 @@ fn stats_fit_bytes(r: &Raster, b: usize) -> bool {
 /// Whether band `b`'s valid cells are whole numbers from 0 to `max`, whatever its type says: an
 /// 8- or 16-bit raster holds fractions after a mosaic with a float one or a resampling. A band
 /// whose statistics list its whole values is only looked at where they leave cells out, under an
-/// alpha; any other is read whole, on several threads, with no look at Cancel.
+/// alpha; any other is read whole, on several threads. That has no look at Cancel: it only compares
+/// numbers (100 million cells in about 0.2 s on one thread), and the much longer encoding after it
+/// does look.
 pub(super) fn whole_cells(r: &Raster, b: usize, max: f32) -> bool {
     let Some(band) = r.bands.get(b) else { return false };
     let whole = |v: f32| !r.is_valid(v) || (v.fract() == 0.0 && (0.0..=max).contains(&v));
