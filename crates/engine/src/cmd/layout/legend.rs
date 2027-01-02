@@ -1043,8 +1043,8 @@ pub(in crate::cmd::layout) fn legend_map<'m>(input: &'m impl crate::cmd::InputSo
 
 /// Says how many layouts' legends keep settings for the classes or patches of a layer now drawn as
 /// a heat map or bins, which its colour bar has no place for (#6580). They stay in the project and apply
-/// again once the points are drawn. Called by `layer.aggregation`, which alone can come second:
-/// `layout.update` refuses these settings for a layer listed by a bar.
+/// again once the points are drawn. Called by `layer.aggregation` and, when its style draws a heat map,
+/// `style.importQgis`: `layout.update` refuses these settings for a layer listed by a bar.
 pub(in crate::cmd) fn bar_settings_notice(s: &mut Session, id: u32) {
     let text = s.map().layer(id).filter(|l| l.bins_points()).and_then(|l| {
         let keeps = |layout: &Layout, kind: &ElementKind| {

@@ -214,3 +214,45 @@ fn a_setting_another_layer_of_the_name_still_shows_is_not_said() {
     s.run("layer.symbology", &json!({"layer": twin_id, "type": "single"})).unwrap();
     assert_eq!(change(&mut s, cities, "heatmap"), hidden("a layout legend keeps", heat));
 }
+
+/// A QGIS style that draws the points as a heat map hides the same settings as `layer.aggregation`, and
+/// says so once: not for a layer that was a heat map already.
+#[test]
+fn a_qgis_heat_map_style_says_the_class_settings_that_stop_showing() {
+    let qml = include_str!("../../../map/testdata/qgis/generated/qml/renderer-heatmapRenderer-weight-field-faded.qml");
+    let (mut s, legend) = laid_out("hexagon");
+    said(&mut s, "none");
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+    let import = |s: &mut Session| {
+        let mark = s.notice_mark();
+        s.run("style.importQgis", &json!({"layer": "Cities", "text": qml})).unwrap();
+        assert!(s.map().layer_by_name("Cities").unwrap().bins_points());
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("layout legend")).collect::<Vec<_>>()
+    };
+    assert!(import(&mut s).is_empty(), "the legend keeps nothing for the classes");
+    said(&mut s, "none");
+    s.run("layout.update", &json!({"element": legend, "classLabels": {"Cities": {"Abidjan": "A"}}})).unwrap();
+    assert_eq!(import(&mut s), hidden("a layout legend keeps", "drawn as a heat map"));
+    assert!(import(&mut s).is_empty(), "its points were hidden before");
+}
+
+/// A legend added for a layer already drawn as a heat map or bins is refused settings for its classes
+/// or patches, so none can be hidden without a word.
+#[test]
+fn a_new_legend_takes_no_class_settings_for_a_heat_map_or_bins() {
+    for shape in ["heatmap", "hexagon", "square"] {
+        let (mut s, _) = laid_out(shape);
+        for given in [
+            json!({"classLabels": {"Cities": {"Abidjan": "A"}}}),
+            json!({"hiddenClasses": {"Cities": ["Abidjan"]}}),
+            json!({"classDetails": {"Cities": {"Abidjan": {"title": "A"}}}}),
+            json!({"headings": [{"text": "West", "classes": {"Cities": ["Abidjan"]}}]}),
+            json!({"patches": {"Cities": {"Abidjan": {"fill": "#ff0000"}}}}),
+            json!({"patches": {"Cities": {"fill": "#ff0000"}}}),
+        ] {
+            let mut params = given.clone();
+            params["type"] = json!("legend");
+            assert!(s.run("layout.addElement", &params).is_err(), "{shape}: {given}");
+        }
+    }
+}
