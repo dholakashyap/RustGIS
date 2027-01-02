@@ -81,3 +81,16 @@ mod vertex_snap_identity;
 mod workflows;
 mod xlsx_places;
 mod zip_columns;
+
+mod cog_workflows;
+mod cube_catalog_workflows;
+mod database_workflows;
+mod document_access_and_notices;
+mod lidar_project_workflows;
+mod plugin_commands;
+mod raster_command_workers;
+mod scans_and_control_points;
+mod source_import_workflows;
+mod spatial_service_workflows;
+mod tile_archive_workflows;
+mod zarr_time_workflows;
