@@ -8885,7 +8885,7 @@ fn geoparquet_export_says_which_values_it_wrote_as_null() {
     let fields = vec![Field::new("id", FieldType::Integer), Field::new("open", FieldType::Boolean), Field::new("name", FieldType::Text)];
     let mut ds = Dataset::new("Values", GeometryType::Point, fields);
     let at = |x: f64| Some(Geometry::Point(rustgis_geom::Coord::new(x, 2.0)));
-    ds.push(at(1.0), vec![Attr::Float(1.5), Attr::Text("yes".into()), Attr::Text("a".into())]);
+    ds.push(at(1.0), vec![Attr::Float(1.5), Attr::Text("maybe".into()), Attr::Text("a".into())]);
     ds.push(at(2.0), vec![Attr::Text("two".into()), Attr::Bool(true), Attr::Int(2)]);
     ds.push(at(3.0), vec![Attr::Int(3), Attr::Null, Attr::Null]);
     let mut clean = ds.clone();
