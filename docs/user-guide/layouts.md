@@ -1059,6 +1059,31 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     point so fitting stays bounded. Like a name's lines, a text stays whole with its row: a row the
     box has no height for is left out, and said. Sizes drawn one inside another have no room for
     one.
+  - **Class details from fields** (`"classDetails"`, set by commands): in place of its classes, a
+    layer is given the fields its codes, titles and texts are in:
+    `layout.update {"element": 3, "classDetails": {"Geology": {"code": "SYMBOL", "title": "NAME", "text": "DESCRIPTION"}}}`.
+    Every class of Unique Values or Graduated Colors gets the values of its first feature, in the
+    layer's order, among those the legend's map frame draws: the ones that the definition query, the
+    time window and the display filters for its scale keep on the map series page shown, wherever the
+    frame is. A layer that is off or out of its scale range is read too, as it would be drawn; of two
+    layers of one name, which share their details, the one drawn comes first. A part no field is named
+    for stays as it was. They are read once, when the command runs, and kept as if given class by
+    class: change one with its label, and run the command again after the data, the classes or the
+    filters change. A field's name is a text, while a class is given an object or `null`, so a class
+    called `code`, `title` or `text` can still be given details by its label; the two forms can't be
+    mixed in one layer. What isn't taken whole is said:
+    - a class whose other features have different values, which gets its first one's;
+    - an empty or null value, which takes that part off the class;
+    - a value past a part's limit, which is cut to it;
+    - a class without a feature that is drawn, which keeps the details it had;
+    - `<all other values>` and `No data`, when features fall there (and a class under that same
+      label): they may be of several kinds, so one feature's details don't name them. Give them
+      details by that label.
+
+    A field the layer hasn't is refused, and so are a layer with no class that has a feature, one
+    drawn without classes (or by sizes alone), one with too many features to class by its expression,
+    and one read from its file a part at a time: load all its features first (**Layers › Load All
+    Features**). Titles are refused too while a class that gets one has a text in `"classLabels"`.
   - **Patches** (`"patches"`, or the colour button beside a class in the Layers section): a patch
     of the legend's own for a layer or a class, drawn in place of its symbol's colours while the map
     keeps the symbol, a white outline on white paper say:
@@ -1556,6 +1581,24 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   element over or under every other, and **Bring Forward** and **Send Backward** move it one
   place, to put a legend over a map frame, say. A locked element keeps its place. From a command:
   `layout.arrange={"element":4,"to":"front"}` (`front`, `forward`, `backward` or `back`).
+- **Align and distribute** (from a command for now; the layout view selects one element at a
+  time): `layout.align={"elements":[4,5,6],"to":"left"}` lines the elements up with the left edge
+  of the box they take up together (`left`, `centerH`, `right`, `top`, `middle` or `bottom`), or
+  with the page's edge with `"relativeTo":"page"`, which also takes a single element.
+  `layout.distribute={"elements":[4,5,6],"axis":"horizontal"}` keeps the first along the axis where
+  it is and spaces the others after it, up to the furthest edge of the row, with equal gaps or,
+  with `"by":"centers"`, equal distances between centres; it needs three elements that can move,
+  and, by gaps, refuses boxes wider together than the row they span (by centres they may overlap).
+  A move that would take an element the command moves itself past ±5000 mm is refused, and
+  nothing moves. A turned element lines up by the box its turn takes up, and a hidden one counts
+  like any other. An element that is locked is left where it is, with a notice; it still marks the
+  edge the others line up with in `layout.align`, and is left out of the row in
+  `layout.distribute`. One drawn where its frame's map shows a place, or a profile beside its
+  frame, is not moved on its own either, and a notice names it: it goes where its frame goes, so
+  it moves when the frame does. The answer's `moved` lists the stored x and y that changed, so a
+  profile is listed and an anchored element is not, and a profile may end past ±5000 mm beside a
+  frame at the page's edge. A notice also says which elements the move takes
+  past the page's edge. A command that moves nothing is no step to undo.
 - **Locked**, at the top of the Format pane, keeps a finished element from being changed by
   mistake: it can still be selected (a lock marks its corner, and it has no handles), but not
   moved, resized, deleted or edited, and a locked map frame's map isn't panned or zoomed. A map
