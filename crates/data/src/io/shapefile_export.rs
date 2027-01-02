@@ -816,7 +816,7 @@ mod tests {
                 let date = date.map(|(y, m, d)| shapefile::dbase::Date::new(d as u32, m as u32, y as u32).unwrap());
                 let value = match field.ty {
                     FieldType::Integer | FieldType::Double => FieldValue::Numeric(super::super::dbf_number(value, field.ty, d, width)),
-                    FieldType::Boolean => FieldValue::Logical(super::super::dbf_boolean(value)),
+                    FieldType::Boolean => FieldValue::Logical(value.as_yes_no()),
                     FieldType::Date => FieldValue::Date(date),
                     FieldType::Text | FieldType::DateTime => FieldValue::Character(text),
                 };

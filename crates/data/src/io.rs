@@ -11926,11 +11926,14 @@ struct DbfLosses {
     text: usize,
     empty: usize,
     rounded: usize,
+    /// Numbers other than 0 and 1 written as yes in a yes/no column.
+    yes: usize,
 }
 
-/// Counts text cut to 254 bytes, non-null values left empty, and numbers rounded to the field's
-/// precision, in rows whose geometry is written. Each kind has one notice naming the affected
-/// source fields (first five, bounded and flattened); a clean dataset gives none.
+/// Counts text cut to 254 bytes, non-null values left empty, numbers rounded to the field's
+/// precision, and numbers other than 0 and 1 written as yes, in rows whose geometry is written.
+/// Each kind has one notice naming the affected source fields (first five, bounded and flattened);
+/// a clean dataset gives none.
 pub fn shapefile_values_notes(ds: &Dataset, target: &str) -> Vec<crate::loss::Note> {
     // A check that never stops can't fail.
     shapefile_values_notes_checked(ds, target, || Ok(())).unwrap_or_default()
@@ -11964,13 +11967,16 @@ fn count_dbf_losses(row: crate::RowRef<'_>, fields: &[Field], decimals: &[usize]
                 let width = if field.ty == FieldType::Integer { 18 } else { 24 };
                 shapefile_encode::count_dbf_number_loss(value, field.ty, d, width, loss);
             }
-            FieldType::Boolean if dbf_boolean(value).is_none() => loss.empty += 1,
+            FieldType::Boolean if value.yes_from_other_number() => loss.yes += 1,
+            FieldType::Boolean if !value.asks_null() && value.as_yes_no().is_none() => loss.empty += 1,
             _ => {}
         }
     }
 }
 
 fn dbf_loss_notes(fields: &[Field], counts: &[DbfLosses], target: &str) -> Vec<crate::loss::Note> {
+    let yes: Vec<_> = counts.iter().map(|n| n.yes).collect();
+    let as_yes = numbers_as_yes_note(fields, &yes, target);
     let selected = |count: fn(&DbfLosses) -> usize| {
         let total: usize = counts.iter().map(count).sum();
         let fields: Vec<_> = fields.iter().zip(counts).filter(|(_, n)| count(n) > 0).map(|(f, _)| f.name.as_str()).collect();
@@ -12005,6 +12011,7 @@ fn dbf_loss_notes(fields: &[Field], counts: &[DbfLosses], target: &str) -> Vec<c
             format!("{target}: {what} rounded to fit dBase field precision, in {fields}"),
         ));
     }
+    notes.extend(as_yes);
     notes
 }
 
@@ -12137,15 +12144,6 @@ fn dbf_date(v: ValueRef<'_>) -> Option<crate::date::Date> {
             Value::Date(d) => Some(d),
             _ => None,
         },
-        _ => None,
-    }
-}
-
-/// The Boolean values the dBase writer accepts; an incompatible value is left empty.
-fn dbf_boolean(value: ValueRef<'_>) -> Option<bool> {
-    match value {
-        ValueRef::Bool(b) => Some(b),
-        ValueRef::Int(i) => Some(i != 0),
         _ => None,
     }
 }
@@ -20718,6 +20716,43 @@ mod tests {
             assert!(shapefile_values_notes(&ds, "cells.zip").is_empty(), "clean: {name}");
         }
         assert!(missing.is_empty(), "losses without notices: {missing:?}");
+    }
+
+    /// A Shapefile's yes/no column follows the rule of the other formats' ones
+    /// ([`ValueRef::as_yes_no`]), streamed or whole: a whole number is yes unless it is 0, text is
+    /// read as its word, and the numbers other than 0 and 1 are counted.
+    #[test]
+    fn a_shapefile_yes_no_column_is_written_by_the_rule_of_the_other_formats() {
+        use crate::loss::LossCode::{ChangedYesNo, DroppedValue};
+        let cells = [
+            (Value::Int(2), Some(true)),
+            (Value::Float(5.0), Some(true)),
+            (Value::Int(1), Some(true)),
+            (Value::Float(1.0), Some(true)),
+            (Value::Int(0), Some(false)),
+            (Value::Text("yes".into()), Some(true)),
+            (Value::Text("no".into()), Some(false)),
+            (Value::Text("maybe".into()), None),
+            (Value::Float(0.5), None),
+            (Value::Text("  ".into()), None),
+            (Value::Null, None),
+        ];
+        let mut ds = Dataset::new("gates", GeometryType::Point, vec![Field::new("open", FieldType::Boolean)]);
+        for (i, (value, _)) in cells.iter().enumerate() {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64, 1.0))), vec![value.clone()]);
+        }
+        let (bytes, _, notes, _) = write_bytes_noted(&ds, "zip", Crs::LonLat, "gates.zip").unwrap();
+        let (back, _) = read_bytes("gates.zip", &bytes).unwrap();
+        for (i, (value, want)) in cells.iter().enumerate() {
+            assert_eq!(back.value(i, 0), &want.map_or(Value::Null, Value::Bool), "{value:?}");
+        }
+        let want = [
+            ("gates.zip: 2 values couldn't be written to their dBase fields and were left empty, in 'open'", DroppedValue),
+            ("gates.zip: 2 numbers other than 0 and 1 were written as yes, in 'open'", ChangedYesNo),
+        ];
+        for notes in [notes, shapefile_values_notes(&ds, "gates.zip")] {
+            assert_eq!(notes.iter().map(|n| (n.as_str(), n.loss.unwrap())).collect::<Vec<_>>(), want);
+        }
     }
 
     #[test]

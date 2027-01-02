@@ -1078,7 +1078,7 @@ A number or time was rounded to what the format or the field holds.
 
 A whole number other than 0 and 1 in a yes/no field was written as yes, so which number it was is lost.
 
-**Where you see it:** exporting a layer whose yes/no field holds such numbers to GeoPackage, GeoParquet or FlatGeobuf.
+**Where you see it:** exporting a layer whose yes/no field holds such numbers to GeoPackage, GeoParquet, FlatGeobuf or Shapefile.
 
 **What to do:** Keep the numbers in a whole number field, or make sure that any number but 0 means yes.
 

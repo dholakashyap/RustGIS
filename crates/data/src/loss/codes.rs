@@ -763,7 +763,7 @@ loss_codes! {
         Changed,
         "A whole number other than 0 and 1 in a yes/no field was written as yes, so which number it was is lost.",
         "Keep the numbers in a whole number field, or make sure that any number but 0 means yes.",
-        "exporting a layer whose yes/no field holds such numbers to GeoPackage, GeoParquet or FlatGeobuf.",
+        "exporting a layer whose yes/no field holds such numbers to GeoPackage, GeoParquet, FlatGeobuf or Shapefile.",
     ),
     ChangedAlphaScale => (
         "changed.alpha-scale",

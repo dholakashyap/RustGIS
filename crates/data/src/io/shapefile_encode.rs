@@ -7,7 +7,7 @@ use std::io::{Cursor, Write as _};
 use shapefile::dbase::encoding::{DynEncoding, Encoding};
 
 use super::{
-    DbfLosses, DbfStyle, FieldText, SHAPEFILE_HEADER, Spec, cut, cut_encoded, dbf_boolean, dbf_date, dbf_float_exponent, shapefile_error,
+    DbfLosses, DbfStyle, FieldText, SHAPEFILE_HEADER, Spec, cut, cut_encoded, dbf_date, dbf_float_exponent, shapefile_error,
     shapefile_table,
 };
 use crate::{Coord, DataError, Field, FieldType, Geometry, GeometryType, Result, RowRef, Value, Zm};
@@ -580,15 +580,16 @@ pub(super) fn encode_dbf_record(
                 }
                 continue;
             }
-            FieldType::Boolean => match dbf_boolean(value) {
+            FieldType::Boolean => match value.as_yes_no() {
                 Some(b) => {
                     let text = if b { "t" } else { "f" };
                     match encoding {
                         None => put_left(to, text.as_bytes()),
                         Some(e) => put_left(to, &e.encode(text).map_err(shapefile_error)?),
                     }
-                    Held::Exact
+                    if value.yes_from_other_number() { Held::Yes } else { Held::Exact }
                 }
+                None if value.asks_null() => Held::Exact,
                 None => Held::Empty,
             },
             FieldType::Date => match dbf_date(value) {
@@ -635,6 +636,8 @@ enum Held {
     Exact,
     Rounded,
     Empty,
+    /// A number other than 0 and 1, as yes.
+    Yes,
 }
 
 impl Held {
@@ -643,6 +646,7 @@ impl Held {
             Held::Exact => {}
             Held::Rounded => loss.rounded += 1,
             Held::Empty => loss.empty += 1,
+            Held::Yes => loss.yes += 1,
         }
     }
 }
