@@ -51,6 +51,8 @@ mod checkpoints;
 mod compare_transforms;
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
+#[path = "tests/sharing_removed_memory.rs"]
+mod sharing_removed_memory;
 
 #[path = "tests/additive_blend.rs"]
 mod additive_blend;
