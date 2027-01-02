@@ -1,6 +1,7 @@
 //! Legends and colorbars.
 
 use super::*;
+use crate::notice_text::NoticeText;
 use rustgis_map::layout::LEGEND_LEVEL_SIZE;
 use std::collections::HashSet;
 
@@ -1043,8 +1044,9 @@ pub(in crate::cmd::layout) fn legend_map<'m>(input: &'m impl crate::cmd::InputSo
 
 /// Says how many layouts' legends keep settings for the classes or patches of a layer now drawn as
 /// a heat map or bins, which its colour bar has no place for (#6580). They stay in the project and apply
-/// again once the points are drawn. Called by `layer.aggregation` and, when its style draws a heat map,
-/// `style.importQgis`: `layout.update` refuses these settings for a layer listed by a bar.
+/// again once the points are drawn. Called as `layer.aggregation` or `style.importQgis` stops drawing the
+/// points: `layout.update` refuses these settings for a layer listed by a bar. A layer added with a QGIS
+/// style beside its file has none yet: legends forget a layer's settings as it is removed.
 pub(in crate::cmd) fn bar_settings_notice(s: &mut Session, id: u32) {
     let text = s.map().layer(id).filter(|l| l.bins_points()).and_then(|l| {
         let keeps = |layout: &Layout, kind: &ElementKind| {
@@ -1072,19 +1074,26 @@ pub(in crate::cmd) fn bar_settings_notice(s: &mut Session, id: u32) {
             keeps_class_settings(kind, &l.name, &|class| classes.contains(class), alone)
         };
         let legends = s.project.layouts.iter().flat_map(|layout| layout.elements.iter().filter(|e| keeps(layout, &e.kind))).count();
-        let (legends, keep) = match legends {
+        let text = match legends {
             0 => return None,
-            1 => ("a layout legend".to_string(), "keeps"),
-            n => (format!("{n} layout legends"), "keep"),
+            1 => {
+                "Layer '{layer}': a layout legend keeps settings for its classes or patches, which don't show while its points are {drawn}; they apply again once the points are drawn"
+            }
+            _ => {
+                "Layer '{layer}': {count} layout legends keep settings for its classes or patches, which don't show while its points are {drawn}; they apply again once the points are drawn"
+            }
         };
-        Some(format!(
-            "Layer '{}': {legends} {keep} settings for its classes or patches, which don't show while its points are {}; they apply again once the points are drawn",
-            crate::project::short_name(&l.name),
-            crate::cmd::diagram::aggregated_as(l)
+        Some(NoticeText::format(
+            text,
+            [
+                ("layer", crate::project::short_name(&l.name).to_string().into()),
+                ("count", legends.to_string().into()),
+                ("drawn", NoticeText::term(crate::cmd::diagram::aggregated_as(l))),
+            ],
         ))
     });
     if let Some(text) = text {
-        s.notify(text, false);
+        s.notify_text(text, false);
     }
 }
 

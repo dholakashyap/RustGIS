@@ -135,6 +135,8 @@ fn a_change_to_a_heat_map_or_bins_says_the_class_settings_that_stop_showing() {
         {
             assert!(said(&mut s, "none").is_empty());
             assert_eq!(said(&mut s, shape), hidden("a layout legend keeps", drawn), "{given}");
+            // They were hidden already.
+            assert!(said(&mut s, shape).is_empty() && said(&mut s, "heatmap").is_empty(), "{given}");
         }
     }
 }
@@ -242,17 +244,19 @@ fn a_qgis_heat_map_style_says_the_class_settings_that_stop_showing() {
 fn a_new_legend_takes_no_class_settings_for_a_heat_map_or_bins() {
     for shape in ["heatmap", "hexagon", "square"] {
         let (mut s, _) = laid_out(shape);
-        for given in [
-            json!({"classLabels": {"Cities": {"Abidjan": "A"}}}),
-            json!({"hiddenClasses": {"Cities": ["Abidjan"]}}),
-            json!({"classDetails": {"Cities": {"Abidjan": {"title": "A"}}}}),
-            json!({"headings": [{"text": "West", "classes": {"Cities": ["Abidjan"]}}]}),
-            json!({"patches": {"Cities": {"Abidjan": {"fill": "#ff0000"}}}}),
-            json!({"patches": {"Cities": {"fill": "#ff0000"}}}),
+        s.run("layout.addElement", &json!({"kind": "legend"})).unwrap();
+        for (given, said) in [
+            (json!({"classLabels": {"Cities": {"Abidjan": "A"}}}), "'Cities' has no classes to rename"),
+            (json!({"hiddenClasses": {"Cities": ["Abidjan"]}}), "'Cities' has no classes to leave out"),
+            (json!({"classDetails": {"Cities": {"Abidjan": {"title": "A"}}}}), "'Cities' has no classes to give details"),
+            (json!({"headings": [{"text": "West", "classes": {"Cities": ["Abidjan"]}}]}), "'Cities' has no classes"),
+            (json!({"patches": {"Cities": {"Abidjan": {"fill": "#ff0000"}}}}), "its colour bar takes no patch"),
+            (json!({"patches": {"Cities": {"fill": "#ff0000"}}}), "its colour bar takes no patch"),
         ] {
             let mut params = given.clone();
-            params["type"] = json!("legend");
-            assert!(s.run("layout.addElement", &params).is_err(), "{shape}: {given}");
+            params["kind"] = json!("legend");
+            let err = s.run("layout.addElement", &params).unwrap_err();
+            assert!(err.contains(said), "{shape}: {given}: {err}");
         }
     }
 }
