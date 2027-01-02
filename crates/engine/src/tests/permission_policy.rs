@@ -5154,3 +5154,87 @@ fn scoped_background_read_keeps_each_callers_routing_rules() {
     assert!(!empty.starts_in_background("identify", &Value::Null, Assistant));
     assert!(empty.starts_in_background("identify", &Value::Null, Mcp));
 }
+
+/// #6646: a list of layers in an approved script is bound as a single layer is, so a name that an
+/// earlier step gives is the layer that step made, also when a layer has that name or id now.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_a_layer_list_binds_the_names_earlier_steps_give() {
+    let folder = TempFolder::new("layer-list");
+    let save = format!("project.saveAs {}", json!({"path": folder.0.join("out.rgis")}));
+    let (scope, _) = assistant(6646);
+    for (steps, kept) in [
+        (
+            r#"layer.rename {"layer":"Rivers","name":"OldRivers"}
+layer.new {"geometry":"line","name":"Rivers"}
+layer.remove {"layer":["Rivers"]}"#,
+            "OldRivers",
+        ),
+        // Named twice, it is one layer.
+        (
+            r#"layer.rename {"layer":"Rivers","name":"OldRivers"}
+layer.new {"geometry":"line","name":"Rivers"}
+layer.remove {"layer":["Rivers","rivers"]}"#,
+            "OldRivers",
+        ),
+        // A number for a name comes before the id it also is.
+        (
+            r#"layer.new {"geometry":"line","name":"1"}
+layer.remove {"layer":["1"]}"#,
+            "Rivers",
+        ),
+    ] {
+        let mut s = world();
+        assert!(s.map().layer(1).is_some(), "a layer has the id 1");
+        let before = s.map().layers.len();
+        let call = Call::script(&format!("{steps}\n{save}"));
+        let p = pending(&s, &scope, &call);
+        s.run_permitted(scope.clone(), p.allow(), &call).unwrap_or_else(|e| panic!("{steps}: {e}"));
+        assert_eq!(s.map().layers.len(), before, "{steps}: only the new layer is removed");
+        assert!(s.map().layer_by_name(kept).is_some() && s.map().layer(1).is_some(), "{steps}");
+    }
+    // What the command refuses in a list is refused in review or when it runs, not passed over.
+    for list in ["[]", "[null]", r#"["Nowhere"]"#] {
+        let mut s = world();
+        let before = s.map().layers.len();
+        let call = Call::script(&format!("layer.remove {{\"layer\":{list}}}\n{save}"));
+        if let Outcome::NeedsApproval(p) = s.review(&scope, &call) {
+            assert!(s.run_permitted(scope.clone(), p.allow(), &call).is_err(), "{list}");
+        }
+        assert_eq!(s.map().layers.len(), before, "{list}");
+    }
+}
+
+/// #6648: a background read of a layer whose name looks like a path asks for approval, and runs once
+/// approved. It still lands only on the layer that was approved.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_an_approved_read_of_a_layer_named_like_a_path_runs() {
+    use rustgis_analysis::control::Control;
+    for (command, params) in [
+        ("table.statistics", json!({"layer": "A: Cities", "field": "pop_max"})),
+        ("data.profile", json!({"layer": "A: Cities"})),
+        ("info.chart", json!({"layer": "A: Cities", "group": "adm0name"})),
+        ("data.similar", json!({"layer": "A: Cities", "row": 0, "fields": ["pop_max"], "count": 2})),
+        ("layer.sizeBy", json!({"layer": "A: Cities", "field": "pop_max"})),
+    ] {
+        let mut s = world();
+        s.run("layer.rename", &json!({"layer": "Cities", "name": "A: Cities"})).unwrap();
+        let (scope, _) = assistant(6648);
+        let call = Call::command(command, params);
+        let p = pending(&s, &scope, &call);
+        let read = s
+            .start_scoped_archive_read(scope.clone(), &call, Some(p.allow()))
+            .unwrap_or_else(|e| panic!("{command}: {e}"))
+            .run(&Control::new())
+            .unwrap();
+        crate::cmd::reads::read_land(&mut s, read).unwrap_or_else(|e| panic!("{command}: {e}"));
+
+        // Another layer takes the name while it is read: the answer isn't given for that one.
+        let p = pending(&s, &scope, &call);
+        let read = s.start_scoped_archive_read(scope, &call, Some(p.allow())).unwrap().run(&Control::new()).unwrap();
+        s.run("layer.rename", &json!({"layer": "A: Cities", "name": "Old"})).unwrap();
+        s.run("layer.rename", &json!({"layer": "Countries", "name": "A: Cities"})).unwrap();
+        assert!(crate::cmd::reads::read_land(&mut s, read).is_err(), "{command}");
+    }
+}

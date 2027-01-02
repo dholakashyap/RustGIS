@@ -1347,17 +1347,12 @@ impl<'a> Builder<'a> {
                 } else {
                     match params.get("layer") {
                         Some(Value::Array(v)) => {
-                            // Reuse the command owner's list resolver, including hostile/null semantics.
-                            match crate::cmd::layer::layer_ids(&self.context(), params) {
-                                Ok(ids) => {
-                                    for id in ids {
-                                        n.targets.push(self.layer_target(id, reads));
-                                    }
-                                }
-                                Err(_) => {
-                                    for v in v {
-                                        n.targets.push(self.layer_target_value(v, reads)?);
-                                    }
+                            // Each as a single one is: a name that an earlier step gives comes
+                            // before a layer that has it now (#6646). One listed twice is one.
+                            for v in v {
+                                let target = self.layer_target_value(v, reads)?;
+                                if !n.targets.iter().any(|t| Self::same_layer_target(t, &target)) {
+                                    n.targets.push(target);
                                 }
                             }
                         }

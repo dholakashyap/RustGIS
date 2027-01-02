@@ -292,11 +292,14 @@ impl Session {
         // was approved. Their admitted owner pins the resolved target; landing rechecks that these
         // selectors still name it (for `edit.calculateGeometry`, `geometry_calc::land_computed`
         // re-resolves `s.layer_id(p)` and requires `id == c.plan.id && layer.instance_id() == c.instance`).
-        let keeps_approved_selector = (matches!(
-            command,
-            "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral" | "raster.scaled" | "edit.calculateGeometry"
-        ) || crate::cmd::surface::COMMANDS.contains(&command))
-            && !self.policy_user();
+        // Any other read keeps what an approval names too, as the approved plan is compared with it
+        // (#6648): its node has the layer's id, so landing is refused if the name means another.
+        let keeps_approved_selector = self.policy.cursor.is_some()
+            || (matches!(
+                command,
+                "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral" | "raster.scaled" | "edit.calculateGeometry"
+            ) || crate::cmd::surface::COMMANDS.contains(&command))
+                && !self.policy_user();
         let pins_layer = matches!(
             command,
             "layer.loadAll"
