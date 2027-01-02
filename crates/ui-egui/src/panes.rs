@@ -3420,6 +3420,9 @@ const MAX_FOLDER_ENTRIES: usize = 300;
 fn listed_extensions() -> Vec<&'static str> {
     let mut exts = crate::add_data_extensions();
     exts.extend_from_slice(rustgis_engine::data::raster::READ_EXTENSIONS);
+    // A file dialog filters by the last ending only. Of gzipped files, just delimited text opens.
+    exts.retain(|x| *x != "gz");
+    exts.extend(["csv.gz", "tsv.gz", "txt.gz", "dat.gz"]);
     // A File Geodatabase's folder, listed as data.
     exts.push("gdb");
     exts.extend(["rgis", "rgisx", "rgispkg", "rgisfield", "rgismap", "rgismpk", "rgislyr", "rgislayout", "rgissetup"]);
@@ -11827,13 +11830,14 @@ pub(crate) mod tests {
         std::fs::create_dir(dir.path().join("parcels.gdb")).unwrap();
         std::fs::create_dir(dir.path().join("2026")).unwrap();
         let mut offered = crate::add_data_extensions();
-        offered.extend(["png", "csv.gz", "rgis", "rgismap", "rgislayout"]);
+        offered.retain(|ext| *ext != "gz");
+        offered.extend(["png", "csv.gz", "tsv.gz", "txt.gz", "dat.gz", "rgis", "rgismap", "rgislayout"]);
         offered.sort();
         offered.dedup();
         for ext in &offered {
             std::fs::write(dir.path().join(format!("a {ext} file.{ext}")), "").unwrap();
         }
-        for other in ["notes.docx", "png", ".hidden.tif", "SCAN.PNG"] {
+        for other in ["notes.docx", "png", ".hidden.tif", "backup.tar.gz", "SCAN.PNG"] {
             std::fs::write(dir.path().join(other), "").unwrap();
         }
         let h = browsing(dir.path());
@@ -11843,7 +11847,7 @@ pub(crate) mod tests {
         for name in ["parcels.gdb", "2026", "SCAN.PNG"] {
             assert!(h.query_by_label(name).is_some(), "{name} isn't listed");
         }
-        for name in ["notes.docx", "png", ".hidden.tif"] {
+        for name in ["notes.docx", "png", ".hidden.tif", "backup.tar.gz"] {
             assert!(h.query_by_label(name).is_none(), "{name} is listed");
         }
         assert!(h.query_by_label_contains("more not shown").is_none());
